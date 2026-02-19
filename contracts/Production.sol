@@ -18,6 +18,25 @@ contract Production is
     UUPSUpgradeable,
     IERC1155Receiver
 {
+    // ─── Errors ──────────────────────────────────────────────────────────
+
+    error NotEntityOwner();
+    error InputLengthMismatch();
+    error QuantityMustBePositive();
+    error ItemLengthMismatch();
+    error EmptyOrder();
+    error SupplierNotRegistered();
+    error ItemQuantityMustBePositive();
+    error NotOrderConsumer();
+    error OrderNotCancellable();
+    error NotOrderSupplier();
+    error OrderNotOpen();
+    error TokenCountMismatch();
+    error NotFulfillmentConsumer();
+    error FulfillmentNotProposed();
+    error NotFulfillmentSupplier();
+    error EscrowTimeoutNotReached();
+
     // ─── Enums ──────────────────────────────────────────────────────────
 
     enum OrderStatus {
@@ -44,6 +63,7 @@ contract Production is
         uint256 quantity;
         uint256[] inputTokenIds;
         uint256[] inputAmounts;
+        string[] inputIngredientUuids;
         string metadataUri;
     }
 
@@ -102,6 +122,11 @@ contract Production is
         string metadataUri
     );
 
+    event ProductionIngredients(
+        uint256 indexed batchTokenId,
+        string[] inputIngredientUuids
+    );
+
     event OrderCreated(
         uint256 indexed orderId,
         address indexed consumer,
@@ -129,10 +154,8 @@ contract Production is
     // ─── Modifiers ──────────────────────────────────────────────────────
 
     modifier onlyEntityOwner(address entity) {
-        require(
-            entityContract.ownerOfEntity(entity) == msg.sender,
-            "Not entity owner"
-        );
+        if (entityContract.ownerOfEntity(entity) != msg.sender)
+            revert NotEntityOwner();
         _;
     }
 
@@ -162,11 +185,11 @@ contract Production is
     function produce(
         ProduceParams calldata p
     ) external onlyEntityOwner(p.entity) {
-        require(
-            p.inputTokenIds.length == p.inputAmounts.length,
-            "Input length mismatch"
-        );
-        require(p.quantity > 0, "Quantity must be positive");
+        if (
+            p.inputTokenIds.length != p.inputAmounts.length ||
+            p.inputTokenIds.length != p.inputIngredientUuids.length
+        ) revert InputLengthMismatch();
+        if (p.quantity == 0) revert QuantityMustBePositive();
 
         if (p.inputTokenIds.length > 0) {
             _burnBatch(p.entity, p.inputTokenIds, p.inputAmounts);
@@ -187,6 +210,13 @@ contract Production is
             p.inputAmounts,
             p.metadataUri
         );
+
+        if (p.inputIngredientUuids.length > 0) {
+            emit ProductionIngredients(
+                batchTokenId,
+                p.inputIngredientUuids
+            );
+        }
     }
 
     // ─── Orders ─────────────────────────────────────────────────────────
@@ -195,15 +225,11 @@ contract Production is
     function createOrder(
         CreateOrderParams calldata p
     ) external onlyEntityOwner(p.consumer) returns (uint256 orderId) {
-        require(
-            p.productUuids.length == p.quantities.length,
-            "Item length mismatch"
-        );
-        require(p.productUuids.length > 0, "Empty order");
-        require(
-            entityContract.isRegisteredEntity(p.supplier),
-            "Supplier not registered"
-        );
+        if (p.productUuids.length != p.quantities.length)
+            revert ItemLengthMismatch();
+        if (p.productUuids.length == 0) revert EmptyOrder();
+        if (!entityContract.isRegisteredEntity(p.supplier))
+            revert SupplierNotRegistered();
 
         orderId = nextOrderId++;
         Order storage order = _orders[orderId];
@@ -214,7 +240,7 @@ contract Production is
         order.status = OrderStatus.Open;
 
         for (uint256 i = 0; i < p.productUuids.length; i++) {
-            require(p.quantities[i] > 0, "Item quantity must be positive");
+            if (p.quantities[i] == 0) revert ItemQuantityMustBePositive();
             _orderItems[orderId][i] = OrderItem({
                 productUuid: p.productUuids[i],
                 quantity: p.quantities[i]
@@ -237,12 +263,11 @@ contract Production is
         uint256 orderId
     ) external onlyEntityOwner(consumer) {
         Order storage order = _orders[orderId];
-        require(order.consumer == consumer, "Not order consumer");
-        require(
-            order.status == OrderStatus.Open ||
-                order.status == OrderStatus.Proposed,
-            "Order not cancellable"
-        );
+        if (order.consumer != consumer) revert NotOrderConsumer();
+        if (
+            order.status != OrderStatus.Open &&
+            order.status != OrderStatus.Proposed
+        ) revert OrderNotCancellable();
 
         if (order.status == OrderStatus.Proposed) {
             uint256 fId = order.activeFulfillmentId;
@@ -266,12 +291,10 @@ contract Production is
         uint256[] calldata batchTokenIds
     ) external onlyEntityOwner(supplier) returns (uint256 fulfillmentId) {
         Order storage order = _orders[orderId];
-        require(order.supplier == supplier, "Not order supplier");
-        require(order.status == OrderStatus.Open, "Order not open");
-        require(
-            batchTokenIds.length == order.itemCount,
-            "Token count mismatch"
-        );
+        if (order.supplier != supplier) revert NotOrderSupplier();
+        if (order.status != OrderStatus.Open) revert OrderNotOpen();
+        if (batchTokenIds.length != order.itemCount)
+            revert TokenCountMismatch();
 
         // Escrow tokens from supplier entity account to this contract
         for (uint256 i = 0; i < order.itemCount; i++) {
@@ -313,11 +336,9 @@ contract Production is
         uint256 fulfillmentId
     ) external onlyEntityOwner(consumer) {
         Fulfillment storage f = _fulfillments[fulfillmentId];
-        require(f.consumer == consumer, "Not fulfillment consumer");
-        require(
-            f.status == FulfillmentStatus.Proposed,
-            "Fulfillment not proposed"
-        );
+        if (f.consumer != consumer) revert NotFulfillmentConsumer();
+        if (f.status != FulfillmentStatus.Proposed)
+            revert FulfillmentNotProposed();
 
         f.status = FulfillmentStatus.Accepted;
 
@@ -343,11 +364,9 @@ contract Production is
         uint256 fulfillmentId
     ) external onlyEntityOwner(consumer) {
         Fulfillment storage f = _fulfillments[fulfillmentId];
-        require(f.consumer == consumer, "Not fulfillment consumer");
-        require(
-            f.status == FulfillmentStatus.Proposed,
-            "Fulfillment not proposed"
-        );
+        if (f.consumer != consumer) revert NotFulfillmentConsumer();
+        if (f.status != FulfillmentStatus.Proposed)
+            revert FulfillmentNotProposed();
 
         f.status = FulfillmentStatus.Rejected;
         _returnFulfillmentTokens(fulfillmentId);
@@ -364,11 +383,9 @@ contract Production is
         uint256 fulfillmentId
     ) external onlyEntityOwner(supplier) {
         Fulfillment storage f = _fulfillments[fulfillmentId];
-        require(f.supplier == supplier, "Not fulfillment supplier");
-        require(
-            f.status == FulfillmentStatus.Proposed,
-            "Fulfillment not proposed"
-        );
+        if (f.supplier != supplier) revert NotFulfillmentSupplier();
+        if (f.status != FulfillmentStatus.Proposed)
+            revert FulfillmentNotProposed();
 
         f.status = FulfillmentStatus.Cancelled;
         _returnFulfillmentTokens(fulfillmentId);
@@ -385,15 +402,11 @@ contract Production is
         uint256 fulfillmentId
     ) external onlyEntityOwner(supplier) {
         Fulfillment storage f = _fulfillments[fulfillmentId];
-        require(f.supplier == supplier, "Not fulfillment supplier");
-        require(
-            f.status == FulfillmentStatus.Proposed,
-            "Fulfillment not proposed"
-        );
-        require(
-            block.timestamp >= f.proposedAt + escrowTimeout,
-            "Escrow timeout not reached"
-        );
+        if (f.supplier != supplier) revert NotFulfillmentSupplier();
+        if (f.status != FulfillmentStatus.Proposed)
+            revert FulfillmentNotProposed();
+        if (block.timestamp < f.proposedAt + escrowTimeout)
+            revert EscrowTimeoutNotReached();
 
         f.status = FulfillmentStatus.Expired;
         _returnFulfillmentTokens(fulfillmentId);

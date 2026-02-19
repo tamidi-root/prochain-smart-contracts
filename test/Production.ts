@@ -99,6 +99,7 @@ describe("Production", function () {
         quantity: 200,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://QmTracking",
       });
 
@@ -123,6 +124,7 @@ describe("Production", function () {
           quantity: 200,
           inputTokenIds: [],
           inputAmounts: [],
+          inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
         })
       )
@@ -155,6 +157,7 @@ describe("Production", function () {
         quantity: 100,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://wheat",
       });
 
@@ -165,6 +168,7 @@ describe("Production", function () {
         quantity: 50,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://water",
       });
 
@@ -180,6 +184,7 @@ describe("Production", function () {
         quantity: 80,
         inputTokenIds: [wheatToken, waterToken],
         inputAmounts: [100, 50],
+        inputIngredientUuids: ["ingredient-wheat", "ingredient-water"],
         metadataUri: "ipfs://flour",
       });
 
@@ -205,9 +210,10 @@ describe("Production", function () {
           quantity: 200,
           inputTokenIds: [],
           inputAmounts: [],
+          inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
         })
-      ).to.be.revertedWith("Not entity owner");
+      ).to.be.revertedWithCustomError(production, "NotEntityOwner");
     });
 
     it("Should revert if input arrays length mismatch", async function () {
@@ -226,9 +232,10 @@ describe("Production", function () {
           quantity: 200,
           inputTokenIds: [1n],
           inputAmounts: [],
+          inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
         })
-      ).to.be.revertedWith("Input length mismatch");
+      ).to.be.revertedWithCustomError(production, "InputLengthMismatch");
     });
 
     it("Should revert if quantity is zero", async function () {
@@ -247,9 +254,10 @@ describe("Production", function () {
           quantity: 0,
           inputTokenIds: [],
           inputAmounts: [],
+          inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
         })
-      ).to.be.revertedWith("Quantity must be positive");
+      ).to.be.revertedWithCustomError(production, "QuantityMustBePositive");
     });
   });
 
@@ -346,7 +354,7 @@ describe("Production", function () {
           productUuids: ["flour"],
           quantities: [100n],
         })
-      ).to.be.revertedWith("Supplier not registered");
+      ).to.be.revertedWithCustomError(production, "SupplierNotRegistered");
     });
 
     it("Should revert if caller is not consumer entity owner", async function () {
@@ -371,7 +379,7 @@ describe("Production", function () {
           productUuids: ["flour"],
           quantities: [100n],
         })
-      ).to.be.revertedWith("Not entity owner");
+      ).to.be.revertedWithCustomError(production, "NotEntityOwner");
     });
   });
 
@@ -399,6 +407,7 @@ describe("Production", function () {
         quantity: 200,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://flour",
       });
 
@@ -409,6 +418,7 @@ describe("Production", function () {
         quantity: 50,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://sugar",
       });
 
@@ -525,7 +535,7 @@ describe("Production", function () {
           production
             .connect(consumerOwner)
             .proposeFulfillment(consumer, orderId, [flourToken, sugarToken])
-        ).to.be.revertedWith("Not order supplier");
+        ).to.be.revertedWithCustomError(production, "NotOrderSupplier");
       });
 
       it("Should revert if order is not open", async function () {
@@ -549,7 +559,7 @@ describe("Production", function () {
           production
             .connect(supplierOwner)
             .proposeFulfillment(supplier, orderId, [flourToken, sugarToken])
-        ).to.be.revertedWith("Order not open");
+        ).to.be.revertedWithCustomError(production, "OrderNotOpen");
       });
     });
 
@@ -805,7 +815,7 @@ describe("Production", function () {
           production
             .connect(supplierOwner)
             .reclaimFulfillment(supplier, 1n)
-        ).to.be.revertedWith("Escrow timeout not reached");
+        ).to.be.revertedWithCustomError(production, "EscrowTimeoutNotReached");
       });
     });
   });
@@ -861,6 +871,7 @@ describe("Production", function () {
         quantity: 100,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://flour",
       });
 
@@ -936,6 +947,7 @@ describe("Production", function () {
         quantity: 200,
         inputTokenIds: [],
         inputAmounts: [],
+        inputIngredientUuids: [],
         metadataUri: "ipfs://QmFlourTracking",
       });
 
@@ -978,6 +990,7 @@ describe("Production", function () {
         quantity: 50,
         inputTokenIds: [flourToken],
         inputAmounts: [200n],
+        inputIngredientUuids: ["ingredient-flour"],
         metadataUri: "ipfs://QmBreadTracking",
       });
 
