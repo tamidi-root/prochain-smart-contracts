@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import "@openzeppelin/contracts-upgradeable/token/ERC1155/ERC1155Upgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
+import "./IEntity.sol";
+
+/// @title Production
+/// @notice ERC1155-based production batch management with on-chain orders and
+///         two-way fulfillment escrow. Each production batch is a semi-fungible
+///         token type. Tokens are held by EntityAccount contracts and managed
+///         internally — no external approvals needed.
+contract Production is
+    ERC1155Upgradeable,
+    OwnableUpgradeable,
+    UUPSUpgradeable,
+    IERC1155Receiver
+{
+    // ─── Enums ──────────────────────────────────────────────────────────
+
+    enum OrderStatus {
+        Open,
+        Proposed,
+        Fulfilled,
+        Cancelled
+    }
+
+    enum FulfillmentStatus {
+        Proposed,
+        Accepted,
+        Rejected,
+        Cancelled,
+        Expired
+    }
+
+    // ─── Structs ────────────────────────────────────────────────────────
+
+    struct ProduceParams {
+        address entity;
+        string productionUuid;
+        string productUuid;
+        uint256 quantity;
+        uint256[] inputTokenIds;
+        uint256[] inputAmounts;
+        string metadataUri;
+    }
+
+    struct CreateOrderParams {
+        address consumer;
+        address supplier;
+        string orderUuid;
+        string[] productUuids;
+        uint256[] quantities;
+    }
+
+    struct Order {
+        address consumer;
+        address supplier;
+        string orderUuid;
+        uint256 itemCount;
+        uint256 activeFulfillmentId; // 0 = none (fulfillment IDs start at 1)
+        OrderStatus status;
+    }
+
+    struct OrderItem {
+        string productUuid;
+        uint256 quantity;
+    }
+
+    struct Fulfillment {
+        uint256 orderId;
+        uint256[] batchTokenIds;
+        address supplier;
+        address consumer;
+        uint256 proposedAt;
+        FulfillmentStatus status;
+    }
+
+    // ─── State variables (append-only for upgrade safety) ───────────────
+
+    IEntity public entityContract;
+    uint256 public escrowTimeout;
+    uint256 public nextOrderId;
+    uint256 public nextFulfillmentId;
+    mapping(uint256 => Order) private _orders;
+    mapping(uint256 => mapping(uint256 => OrderItem)) private _orderItems;
+    mapping(uint256 => Fulfillment) private _fulfillments;
+    // ---- future state variables go below this line ----
+
+    // ─── Events ─────────────────────────────────────────────────────────
+
+    event ProductionExecuted(
+        uint256 indexed batchTokenId,
+        address indexed producer,
+        string productionUuid,
+        string productUuid,
+        uint256 quantity,
+        uint256[] inputTokenIds,
+        uint256[] inputAmounts,
+        string metadataUri
+    );
+
+    event OrderCreated(
+        uint256 indexed orderId,
+        address indexed consumer,
+        address indexed supplier,
+        string orderUuid,
+        string[] productUuids,
+        uint256[] quantities
+    );
+
+    event OrderCancelled(uint256 indexed orderId);
+
+    event FulfillmentProposed(
+        uint256 indexed fulfillmentId,
+        uint256 indexed orderId,
+        uint256[] batchTokenIds,
+        address supplier,
+        address consumer
+    );
+
+    event FulfillmentAccepted(uint256 indexed fulfillmentId);
+    event FulfillmentRejected(uint256 indexed fulfillmentId);
+    event FulfillmentCancelled(uint256 indexed fulfillmentId);
+    event FulfillmentExpired(uint256 indexed fulfillmentId);
+
+    // ─── Modifiers ──────────────────────────────────────────────────────
+
+    modifier onlyEntityOwner(address entity) {
+        require(
+            entityContract.ownerOfEntity(entity) == msg.sender,
+            "Not entity owner"
+        );
+        _;
+    }
+
+    // ─── Constructor / Initializer ──────────────────────────────────────
+
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    function initialize(
+        address _entityContract,
+        uint256 _escrowTimeout
+    ) public initializer {
+        __ERC1155_init("");
+        __Ownable_init(msg.sender);
+        __UUPSUpgradeable_init();
+        entityContract = IEntity(_entityContract);
+        escrowTimeout = _escrowTimeout;
+        nextFulfillmentId = 1; // start at 1 so 0 means "no active fulfillment"
+    }
+
+    // ─── Production ─────────────────────────────────────────────────────
+
+    /// @notice Produce a batch: burn input tokens (ingredients) and mint
+    ///         output tokens to the entity's EntityAccount.
+    function produce(
+        ProduceParams calldata p
+    ) external onlyEntityOwner(p.entity) {
+        require(
+            p.inputTokenIds.length == p.inputAmounts.length,
+            "Input length mismatch"
+        );
+        require(p.quantity > 0, "Quantity must be positive");
+
+        if (p.inputTokenIds.length > 0) {
+            _burnBatch(p.entity, p.inputTokenIds, p.inputAmounts);
+        }
+
+        uint256 batchTokenId = uint256(
+            keccak256(abi.encodePacked(p.productionUuid))
+        );
+        _mint(p.entity, batchTokenId, p.quantity, "");
+
+        emit ProductionExecuted(
+            batchTokenId,
+            p.entity,
+            p.productionUuid,
+            p.productUuid,
+            p.quantity,
+            p.inputTokenIds,
+            p.inputAmounts,
+            p.metadataUri
+        );
+    }
+
+    // ─── Orders ─────────────────────────────────────────────────────────
+
+    /// @notice Create a multi-item order (buy intent) from consumer to supplier.
+    function createOrder(
+        CreateOrderParams calldata p
+    ) external onlyEntityOwner(p.consumer) returns (uint256 orderId) {
+        require(
+            p.productUuids.length == p.quantities.length,
+            "Item length mismatch"
+        );
+        require(p.productUuids.length > 0, "Empty order");
+        require(
+            entityContract.isRegisteredEntity(p.supplier),
+            "Supplier not registered"
+        );
+
+        orderId = nextOrderId++;
+        Order storage order = _orders[orderId];
+        order.consumer = p.consumer;
+        order.supplier = p.supplier;
+        order.orderUuid = p.orderUuid;
+        order.itemCount = p.productUuids.length;
+        order.status = OrderStatus.Open;
+
+        for (uint256 i = 0; i < p.productUuids.length; i++) {
+            require(p.quantities[i] > 0, "Item quantity must be positive");
+            _orderItems[orderId][i] = OrderItem({
+                productUuid: p.productUuids[i],
+                quantity: p.quantities[i]
+            });
+        }
+
+        emit OrderCreated(
+            orderId,
+            p.consumer,
+            p.supplier,
+            p.orderUuid,
+            p.productUuids,
+            p.quantities
+        );
+    }
+
+    /// @notice Cancel an order. Auto-rejects any pending fulfillment proposal.
+    function cancelOrder(
+        address consumer,
+        uint256 orderId
+    ) external onlyEntityOwner(consumer) {
+        Order storage order = _orders[orderId];
+        require(order.consumer == consumer, "Not order consumer");
+        require(
+            order.status == OrderStatus.Open ||
+                order.status == OrderStatus.Proposed,
+            "Order not cancellable"
+        );
+
+        if (order.status == OrderStatus.Proposed) {
+            uint256 fId = order.activeFulfillmentId;
+            Fulfillment storage f = _fulfillments[fId];
+            f.status = FulfillmentStatus.Rejected;
+            _returnFulfillmentTokens(fId);
+            emit FulfillmentRejected(fId);
+        }
+
+        order.status = OrderStatus.Cancelled;
+        order.activeFulfillmentId = 0;
+        emit OrderCancelled(orderId);
+    }
+
+    // ─── Fulfillment ────────────────────────────────────────────────────
+
+    /// @notice Propose fulfillment for an order. Escrows all required tokens.
+    function proposeFulfillment(
+        address supplier,
+        uint256 orderId,
+        uint256[] calldata batchTokenIds
+    ) external onlyEntityOwner(supplier) returns (uint256 fulfillmentId) {
+        Order storage order = _orders[orderId];
+        require(order.supplier == supplier, "Not order supplier");
+        require(order.status == OrderStatus.Open, "Order not open");
+        require(
+            batchTokenIds.length == order.itemCount,
+            "Token count mismatch"
+        );
+
+        // Escrow tokens from supplier entity account to this contract
+        for (uint256 i = 0; i < order.itemCount; i++) {
+            uint256 qty = _orderItems[orderId][i].quantity;
+            _safeTransferFrom(
+                supplier,
+                address(this),
+                batchTokenIds[i],
+                qty,
+                ""
+            );
+        }
+
+        fulfillmentId = nextFulfillmentId++;
+        _fulfillments[fulfillmentId] = Fulfillment({
+            orderId: orderId,
+            batchTokenIds: batchTokenIds,
+            supplier: supplier,
+            consumer: order.consumer,
+            proposedAt: block.timestamp,
+            status: FulfillmentStatus.Proposed
+        });
+
+        order.status = OrderStatus.Proposed;
+        order.activeFulfillmentId = fulfillmentId;
+
+        emit FulfillmentProposed(
+            fulfillmentId,
+            orderId,
+            batchTokenIds,
+            supplier,
+            order.consumer
+        );
+    }
+
+    /// @notice Accept a fulfillment. Transfers escrowed tokens to consumer.
+    function acceptFulfillment(
+        address consumer,
+        uint256 fulfillmentId
+    ) external onlyEntityOwner(consumer) {
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        require(f.consumer == consumer, "Not fulfillment consumer");
+        require(
+            f.status == FulfillmentStatus.Proposed,
+            "Fulfillment not proposed"
+        );
+
+        f.status = FulfillmentStatus.Accepted;
+
+        Order storage order = _orders[f.orderId];
+        for (uint256 i = 0; i < order.itemCount; i++) {
+            uint256 qty = _orderItems[f.orderId][i].quantity;
+            _safeTransferFrom(
+                address(this),
+                consumer,
+                f.batchTokenIds[i],
+                qty,
+                ""
+            );
+        }
+
+        order.status = OrderStatus.Fulfilled;
+        emit FulfillmentAccepted(fulfillmentId);
+    }
+
+    /// @notice Reject a fulfillment. Returns escrowed tokens to supplier.
+    function rejectFulfillment(
+        address consumer,
+        uint256 fulfillmentId
+    ) external onlyEntityOwner(consumer) {
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        require(f.consumer == consumer, "Not fulfillment consumer");
+        require(
+            f.status == FulfillmentStatus.Proposed,
+            "Fulfillment not proposed"
+        );
+
+        f.status = FulfillmentStatus.Rejected;
+        _returnFulfillmentTokens(fulfillmentId);
+
+        Order storage order = _orders[f.orderId];
+        order.status = OrderStatus.Open;
+        order.activeFulfillmentId = 0;
+        emit FulfillmentRejected(fulfillmentId);
+    }
+
+    /// @notice Cancel a fulfillment proposal. Supplier reclaims escrowed tokens.
+    function cancelFulfillment(
+        address supplier,
+        uint256 fulfillmentId
+    ) external onlyEntityOwner(supplier) {
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        require(f.supplier == supplier, "Not fulfillment supplier");
+        require(
+            f.status == FulfillmentStatus.Proposed,
+            "Fulfillment not proposed"
+        );
+
+        f.status = FulfillmentStatus.Cancelled;
+        _returnFulfillmentTokens(fulfillmentId);
+
+        Order storage order = _orders[f.orderId];
+        order.status = OrderStatus.Open;
+        order.activeFulfillmentId = 0;
+        emit FulfillmentCancelled(fulfillmentId);
+    }
+
+    /// @notice Reclaim escrowed tokens after escrow timeout expires.
+    function reclaimFulfillment(
+        address supplier,
+        uint256 fulfillmentId
+    ) external onlyEntityOwner(supplier) {
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        require(f.supplier == supplier, "Not fulfillment supplier");
+        require(
+            f.status == FulfillmentStatus.Proposed,
+            "Fulfillment not proposed"
+        );
+        require(
+            block.timestamp >= f.proposedAt + escrowTimeout,
+            "Escrow timeout not reached"
+        );
+
+        f.status = FulfillmentStatus.Expired;
+        _returnFulfillmentTokens(fulfillmentId);
+
+        Order storage order = _orders[f.orderId];
+        order.status = OrderStatus.Open;
+        order.activeFulfillmentId = 0;
+        emit FulfillmentExpired(fulfillmentId);
+    }
+
+    // ─── Admin ──────────────────────────────────────────────────────────
+
+    /// @notice Update the escrow timeout duration.
+    function setEscrowTimeout(uint256 _escrowTimeout) external onlyOwner {
+        escrowTimeout = _escrowTimeout;
+    }
+
+    // ─── View functions ─────────────────────────────────────────────────
+
+    /// @notice Get an order by ID.
+    function getOrder(
+        uint256 orderId
+    )
+        external
+        view
+        returns (
+            address consumer,
+            address supplier,
+            string memory orderUuid,
+            uint256 itemCount,
+            uint256 activeFulfillmentId,
+            OrderStatus status
+        )
+    {
+        Order storage o = _orders[orderId];
+        return (
+            o.consumer,
+            o.supplier,
+            o.orderUuid,
+            o.itemCount,
+            o.activeFulfillmentId,
+            o.status
+        );
+    }
+
+    /// @notice Get an order item by order ID and index.
+    function getOrderItem(
+        uint256 orderId,
+        uint256 itemIndex
+    ) external view returns (string memory productUuid, uint256 quantity) {
+        OrderItem storage item = _orderItems[orderId][itemIndex];
+        return (item.productUuid, item.quantity);
+    }
+
+    /// @notice Get a fulfillment by ID.
+    function getFulfillment(
+        uint256 fulfillmentId
+    )
+        external
+        view
+        returns (
+            uint256 orderId,
+            uint256[] memory batchTokenIds,
+            address supplier,
+            address consumer,
+            uint256 proposedAt,
+            FulfillmentStatus status
+        )
+    {
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        return (
+            f.orderId,
+            f.batchTokenIds,
+            f.supplier,
+            f.consumer,
+            f.proposedAt,
+            f.status
+        );
+    }
+
+    // ─── Internal helpers ───────────────────────────────────────────────
+
+    /// @dev Returns escrowed tokens for a fulfillment back to the supplier.
+    function _returnFulfillmentTokens(uint256 fulfillmentId) private {
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        uint256 oId = f.orderId;
+        uint256 count = _orders[oId].itemCount;
+        for (uint256 i = 0; i < count; i++) {
+            _safeTransferFrom(
+                address(this),
+                f.supplier,
+                f.batchTokenIds[i],
+                _orderItems[oId][i].quantity,
+                ""
+            );
+        }
+    }
+
+    // ─── IERC1155Receiver (for holding escrowed tokens) ─────────────────
+
+    function onERC1155Received(
+        address,
+        address,
+        uint256,
+        uint256,
+        bytes calldata
+    ) external pure override returns (bytes4) {
+        return this.onERC1155Received.selector;
+    }
+
+    function onERC1155BatchReceived(
+        address,
+        address,
+        uint256[] calldata,
+        uint256[] calldata,
+        bytes calldata
+    ) external pure override returns (bytes4) {
+        return this.onERC1155BatchReceived.selector;
+    }
+
+    /// @notice ERC165 support — declares ERC1155 + ERC1155Receiver interfaces.
+    function supportsInterface(
+        bytes4 interfaceId
+    ) public view override(ERC1155Upgradeable, IERC165) returns (bool) {
+        return
+            interfaceId == type(IERC1155Receiver).interfaceId ||
+            super.supportsInterface(interfaceId);
+    }
+
+    // ─── UUPS ───────────────────────────────────────────────────────────
+
+    function _authorizeUpgrade(
+        address newImplementation
+    ) internal override onlyOwner {}
+}
