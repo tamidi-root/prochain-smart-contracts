@@ -1,0 +1,11 @@
+{
+  "SupplyChainModule": {
+    "escrowTimeout": 259200
+  },
+  "UpgradeEntityModule": {
+    "entityProxyAddress": ""
+  },
+  "UpgradeProductionModule": {
+    "productionProxyAddress": ""
+  }
+}

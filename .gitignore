@@ -19,5 +19,8 @@
 # Hardhat coverage reports
 /coverage
 
+# Hardhat Ignition deployment artifacts
+/ignition/deployments
+
 # Environment variables
 .env

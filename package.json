@@ -2,8 +2,20 @@
   "name": "smart-contracts",
   "version": "1.0.0",
   "type": "module",
+  "scripts": {
+    "compile": "npx hardhat compile",
+    "test": "npx hardhat test",
+    "deploy:local": "npx hardhat ignition deploy ignition/modules/SupplyChain.ts",
+    "deploy:testnet": "npx hardhat ignition deploy --network baseSepolia --parameters ignition/parameters/baseSepolia.json ignition/modules/SupplyChain.ts",
+    "deploy:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/SupplyChain.ts",
+    "upgrade:entity:testnet": "npx hardhat ignition deploy --network baseSepolia --parameters ignition/parameters/baseSepolia.json ignition/modules/UpgradeEntity.ts",
+    "upgrade:entity:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/UpgradeEntity.ts",
+    "upgrade:production:testnet": "npx hardhat ignition deploy --network baseSepolia --parameters ignition/parameters/baseSepolia.json ignition/modules/UpgradeProduction.ts",
+    "upgrade:production:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/UpgradeProduction.ts"
+  },
   "devDependencies": {
     "@nomicfoundation/hardhat-ethers": "^4.0.4",
+    "@nomicfoundation/hardhat-ethers-chai-matchers": "^3.0.2",
     "@nomicfoundation/hardhat-ignition": "^3.0.7",
     "@nomicfoundation/hardhat-toolbox-mocha-ethers": "^3.0.2",
     "@types/chai": "^4.3.20",
