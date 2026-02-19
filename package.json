@@ -11,6 +11,7 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^22.19.11",
     "chai": "^5.3.3",
+    "dotenv": "^17.3.1",
     "ethers": "^6.16.0",
     "forge-std": "github:foundry-rs/forge-std#v1.9.4",
     "hardhat": "^3.1.8",
