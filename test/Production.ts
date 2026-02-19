@@ -467,14 +467,23 @@ describe("Production", function () {
 
         const fulfillmentId = await production
           .connect(supplierOwner)
-          .proposeFulfillment.staticCall(supplier, orderId, [
-            flourToken,
-            sugarToken,
-          ]);
+          .proposeFulfillment.staticCall(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         // Tokens should be in escrow (production contract)
         const productionAddr = await production.getAddress();
@@ -509,16 +518,16 @@ describe("Production", function () {
         await expect(
           production
             .connect(supplierOwner)
-            .proposeFulfillment(supplier, orderId, [flourToken, sugarToken])
+            .proposeFulfillment(
+              supplier,
+              orderId,
+              [flourToken, sugarToken],
+              [200n, 50n],
+              [1n, 1n]
+            )
         )
           .to.emit(production, "FulfillmentProposed")
-          .withArgs(
-            1n,
-            orderId,
-            [flourToken, sugarToken],
-            supplier,
-            consumer
-          );
+          .withArgs(1n, orderId, supplier, consumer);
       });
 
       it("Should revert if not the order supplier", async function () {
@@ -534,7 +543,13 @@ describe("Production", function () {
         await expect(
           production
             .connect(consumerOwner)
-            .proposeFulfillment(consumer, orderId, [flourToken, sugarToken])
+            .proposeFulfillment(
+              consumer,
+              orderId,
+              [flourToken, sugarToken],
+              [200n, 50n],
+              [1n, 1n]
+            )
         ).to.be.revertedWithCustomError(production, "NotOrderSupplier");
       });
 
@@ -558,7 +573,13 @@ describe("Production", function () {
         await expect(
           production
             .connect(supplierOwner)
-            .proposeFulfillment(supplier, orderId, [flourToken, sugarToken])
+            .proposeFulfillment(
+              supplier,
+              orderId,
+              [flourToken, sugarToken],
+              [200n, 50n],
+              [1n, 1n]
+            )
         ).to.be.revertedWithCustomError(production, "OrderNotOpen");
       });
     });
@@ -578,14 +599,23 @@ describe("Production", function () {
 
         const fulfillmentId = await production
           .connect(supplierOwner)
-          .proposeFulfillment.staticCall(supplier, orderId, [
-            flourToken,
-            sugarToken,
-          ]);
+          .proposeFulfillment.staticCall(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await production
           .connect(consumerOwner)
@@ -616,7 +646,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await expect(
           production
@@ -643,7 +679,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await production
           .connect(consumerOwner)
@@ -675,7 +717,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await expect(
           production
@@ -700,7 +748,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await production
           .connect(supplierOwner)
@@ -727,7 +781,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await expect(
           production
@@ -752,7 +812,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         // Advance time past escrow timeout
         await ethers.provider.send("evm_increaseTime", [THREE_DAYS + 1]);
@@ -783,7 +849,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await ethers.provider.send("evm_increaseTime", [THREE_DAYS + 1]);
         await ethers.provider.send("evm_mine", []);
@@ -809,7 +881,13 @@ describe("Production", function () {
 
         await production
           .connect(supplierOwner)
-          .proposeFulfillment(supplier, orderId, [flourToken, sugarToken]);
+          .proposeFulfillment(
+            supplier,
+            orderId,
+            [flourToken, sugarToken],
+            [200n, 50n],
+            [1n, 1n]
+          );
 
         await expect(
           production
@@ -887,7 +965,7 @@ describe("Production", function () {
       const flourToken = batchTokenId("flour-batch");
       await production
         .connect(supplierOwner)
-        .proposeFulfillment(supplier, 0n, [flourToken]);
+        .proposeFulfillment(supplier, 0n, [flourToken], [100n], [1n]);
 
       // Cancel order — should auto-reject fulfillment
       await expect(
@@ -966,7 +1044,7 @@ describe("Production", function () {
       // 4. Supplier proposes fulfillment
       await production
         .connect(supplierOwner)
-        .proposeFulfillment(flourMill, 0n, [flourToken]);
+        .proposeFulfillment(flourMill, 0n, [flourToken], [200n], [1n]);
 
       // Tokens in escrow
       const productionAddr = await production.getAddress();

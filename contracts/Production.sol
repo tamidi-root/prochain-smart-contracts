@@ -31,7 +31,9 @@ contract Production is
     error OrderNotCancellable();
     error NotOrderSupplier();
     error OrderNotOpen();
-    error TokenCountMismatch();
+    error FulfillmentBatchLengthMismatch();
+    error FulfillmentItemCountMismatch();
+    error FulfillmentAmountMismatch();
     error NotFulfillmentConsumer();
     error FulfillmentNotProposed();
     error NotFulfillmentSupplier();
@@ -92,6 +94,8 @@ contract Production is
     struct Fulfillment {
         uint256 orderId;
         uint256[] batchTokenIds;
+        uint256[] batchAmounts;
+        uint256[] itemBatchCounts;
         address supplier;
         address consumer;
         uint256 proposedAt;
@@ -141,9 +145,15 @@ contract Production is
     event FulfillmentProposed(
         uint256 indexed fulfillmentId,
         uint256 indexed orderId,
-        uint256[] batchTokenIds,
         address supplier,
         address consumer
+    );
+
+    event FulfillmentBatches(
+        uint256 indexed fulfillmentId,
+        uint256[] batchTokenIds,
+        uint256[] batchAmounts,
+        uint256[] itemBatchCounts
     );
 
     event FulfillmentAccepted(uint256 indexed fulfillmentId);
@@ -285,33 +295,52 @@ contract Production is
     // ─── Fulfillment ────────────────────────────────────────────────────
 
     /// @notice Propose fulfillment for an order. Escrows all required tokens.
+    ///         Each order item can be fulfilled by multiple batches.
+    ///         `itemBatchCounts[i]` = how many entries in batchTokenIds/batchAmounts
+    ///         belong to order item i. The sum of amounts per item must match the
+    ///         order item quantity.
     function proposeFulfillment(
         address supplier,
         uint256 orderId,
-        uint256[] calldata batchTokenIds
+        uint256[] calldata batchTokenIds,
+        uint256[] calldata batchAmounts,
+        uint256[] calldata itemBatchCounts
     ) external onlyEntityOwner(supplier) returns (uint256 fulfillmentId) {
         Order storage order = _orders[orderId];
         if (order.supplier != supplier) revert NotOrderSupplier();
         if (order.status != OrderStatus.Open) revert OrderNotOpen();
-        if (batchTokenIds.length != order.itemCount)
-            revert TokenCountMismatch();
+        if (batchTokenIds.length != batchAmounts.length)
+            revert FulfillmentBatchLengthMismatch();
+        if (itemBatchCounts.length != order.itemCount)
+            revert FulfillmentItemCountMismatch();
 
-        // Escrow tokens from supplier entity account to this contract
+        // Validate amounts per order item and escrow tokens
+        uint256 cursor;
         for (uint256 i = 0; i < order.itemCount; i++) {
-            uint256 qty = _orderItems[orderId][i].quantity;
-            _safeTransferFrom(
-                supplier,
-                address(this),
-                batchTokenIds[i],
-                qty,
-                ""
-            );
+            uint256 total;
+            for (uint256 j = 0; j < itemBatchCounts[i]; j++) {
+                total += batchAmounts[cursor];
+                _safeTransferFrom(
+                    supplier,
+                    address(this),
+                    batchTokenIds[cursor],
+                    batchAmounts[cursor],
+                    ""
+                );
+                cursor++;
+            }
+            if (total != _orderItems[orderId][i].quantity)
+                revert FulfillmentAmountMismatch();
         }
+        if (cursor != batchTokenIds.length)
+            revert FulfillmentBatchLengthMismatch();
 
         fulfillmentId = nextFulfillmentId++;
         _fulfillments[fulfillmentId] = Fulfillment({
             orderId: orderId,
             batchTokenIds: batchTokenIds,
+            batchAmounts: batchAmounts,
+            itemBatchCounts: itemBatchCounts,
             supplier: supplier,
             consumer: order.consumer,
             proposedAt: block.timestamp,
@@ -324,9 +353,15 @@ contract Production is
         emit FulfillmentProposed(
             fulfillmentId,
             orderId,
-            batchTokenIds,
             supplier,
             order.consumer
+        );
+
+        emit FulfillmentBatches(
+            fulfillmentId,
+            batchTokenIds,
+            batchAmounts,
+            itemBatchCounts
         );
     }
 
@@ -342,19 +377,17 @@ contract Production is
 
         f.status = FulfillmentStatus.Accepted;
 
-        Order storage order = _orders[f.orderId];
-        for (uint256 i = 0; i < order.itemCount; i++) {
-            uint256 qty = _orderItems[f.orderId][i].quantity;
+        for (uint256 i = 0; i < f.batchTokenIds.length; i++) {
             _safeTransferFrom(
                 address(this),
                 consumer,
                 f.batchTokenIds[i],
-                qty,
+                f.batchAmounts[i],
                 ""
             );
         }
 
-        order.status = OrderStatus.Fulfilled;
+        _orders[f.orderId].status = OrderStatus.Fulfilled;
         emit FulfillmentAccepted(fulfillmentId);
     }
 
@@ -470,6 +503,8 @@ contract Production is
         returns (
             uint256 orderId,
             uint256[] memory batchTokenIds,
+            uint256[] memory batchAmounts,
+            uint256[] memory itemBatchCounts,
             address supplier,
             address consumer,
             uint256 proposedAt,
@@ -480,6 +515,8 @@ contract Production is
         return (
             f.orderId,
             f.batchTokenIds,
+            f.batchAmounts,
+            f.itemBatchCounts,
             f.supplier,
             f.consumer,
             f.proposedAt,
@@ -492,14 +529,12 @@ contract Production is
     /// @dev Returns escrowed tokens for a fulfillment back to the supplier.
     function _returnFulfillmentTokens(uint256 fulfillmentId) private {
         Fulfillment storage f = _fulfillments[fulfillmentId];
-        uint256 oId = f.orderId;
-        uint256 count = _orders[oId].itemCount;
-        for (uint256 i = 0; i < count; i++) {
+        for (uint256 i = 0; i < f.batchTokenIds.length; i++) {
             _safeTransferFrom(
                 address(this),
                 f.supplier,
                 f.batchTokenIds[i],
-                _orderItems[oId][i].quantity,
+                f.batchAmounts[i],
                 ""
             );
         }
