@@ -4,8 +4,10 @@ pragma solidity ^0.8.28;
 import "@openzeppelin/contracts-upgradeable/token/ERC1155/ERC1155Upgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/metatx/ERC2771ContextUpgradeable.sol";
 import "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
 import "./IEntity.sol";
+import "./IProduct.sol";
 
 /// @title Production
 /// @notice ERC1155-based production batch management with on-chain orders and
@@ -16,6 +18,7 @@ contract Production is
     ERC1155Upgradeable,
     OwnableUpgradeable,
     UUPSUpgradeable,
+    ERC2771ContextUpgradeable,
     IERC1155Receiver
 {
     // ─── Errors ──────────────────────────────────────────────────────────
@@ -23,6 +26,8 @@ contract Production is
     error NotEntityOwner();
     error InputLengthMismatch();
     error QuantityMustBePositive();
+    error ProductNotRegistered();
+    error ProductNotOwnedByEntity();
     error ItemLengthMismatch();
     error EmptyOrder();
     error SupplierNotRegistered();
@@ -60,34 +65,34 @@ contract Production is
 
     struct ProduceParams {
         address entity;
-        string productionUuid;
-        string productUuid;
+        bytes16 productionUuid;
+        bytes16 productUuid;
         uint256 quantity;
         uint256[] inputTokenIds;
         uint256[] inputAmounts;
-        string[] inputIngredientUuids;
+        bytes16[] inputIngredientUuids;
         string metadataUri;
     }
 
     struct CreateOrderParams {
         address consumer;
         address supplier;
-        string orderUuid;
-        string[] productUuids;
+        bytes16 orderUuid;
+        bytes16[] productUuids;
         uint256[] quantities;
     }
 
     struct Order {
         address consumer;
         address supplier;
-        string orderUuid;
+        bytes16 orderUuid;
         uint256 itemCount;
         uint256 activeFulfillmentId; // 0 = none (fulfillment IDs start at 1)
         OrderStatus status;
     }
 
     struct OrderItem {
-        string productUuid;
+        bytes16 productUuid;
         uint256 quantity;
     }
 
@@ -111,6 +116,7 @@ contract Production is
     mapping(uint256 => Order) private _orders;
     mapping(uint256 => mapping(uint256 => OrderItem)) private _orderItems;
     mapping(uint256 => Fulfillment) private _fulfillments;
+    IProduct public productContract;
     // ---- future state variables go below this line ----
 
     // ─── Events ─────────────────────────────────────────────────────────
@@ -118,8 +124,8 @@ contract Production is
     event ProductionExecuted(
         uint256 indexed batchTokenId,
         address indexed producer,
-        string productionUuid,
-        string productUuid,
+        bytes16 productionUuid,
+        bytes16 productUuid,
         uint256 quantity,
         uint256[] inputTokenIds,
         uint256[] inputAmounts,
@@ -128,15 +134,15 @@ contract Production is
 
     event ProductionIngredients(
         uint256 indexed batchTokenId,
-        string[] inputIngredientUuids
+        bytes16[] inputIngredientUuids
     );
 
     event OrderCreated(
         uint256 indexed orderId,
         address indexed consumer,
         address indexed supplier,
-        string orderUuid,
-        string[] productUuids,
+        bytes16 orderUuid,
+        bytes16[] productUuids,
         uint256[] quantities
     );
 
@@ -164,7 +170,7 @@ contract Production is
     // ─── Modifiers ──────────────────────────────────────────────────────
 
     modifier onlyEntityOwner(address entity) {
-        if (entityContract.ownerOfEntity(entity) != msg.sender)
+        if (entityContract.ownerOfEntity(entity) != _msgSender())
             revert NotEntityOwner();
         _;
     }
@@ -172,18 +178,22 @@ contract Production is
     // ─── Constructor / Initializer ──────────────────────────────────────
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {
+    constructor(
+        address trustedForwarder_
+    ) ERC2771ContextUpgradeable(trustedForwarder_) {
         _disableInitializers();
     }
 
     function initialize(
         address _entityContract,
+        address _productContract,
         uint256 _escrowTimeout
     ) public initializer {
         __ERC1155_init("");
-        __Ownable_init(msg.sender);
+        __Ownable_init(_msgSender());
         __UUPSUpgradeable_init();
         entityContract = IEntity(_entityContract);
+        productContract = IProduct(_productContract);
         escrowTimeout = _escrowTimeout;
         nextFulfillmentId = 1; // start at 1 so 0 means "no active fulfillment"
     }
@@ -201,13 +211,18 @@ contract Production is
         ) revert InputLengthMismatch();
         if (p.quantity == 0) revert QuantityMustBePositive();
 
+        // Validate product is registered on-chain and belongs to this entity
+        if (!productContract.isRegisteredProduct(p.productUuid))
+            revert ProductNotRegistered();
+        uint256 productTokenId = uint256(uint128(p.productUuid));
+        if (productContract.productEntity(productTokenId) != p.entity)
+            revert ProductNotOwnedByEntity();
+
         if (p.inputTokenIds.length > 0) {
             _burnBatch(p.entity, p.inputTokenIds, p.inputAmounts);
         }
 
-        uint256 batchTokenId = uint256(
-            keccak256(abi.encodePacked(p.productionUuid))
-        );
+        uint256 batchTokenId = uint256(uint128(p.productionUuid));
         _mint(p.entity, batchTokenId, p.quantity, "");
 
         emit ProductionExecuted(
@@ -468,7 +483,7 @@ contract Production is
         returns (
             address consumer,
             address supplier,
-            string memory orderUuid,
+            bytes16 orderUuid,
             uint256 itemCount,
             uint256 activeFulfillmentId,
             OrderStatus status
@@ -489,7 +504,7 @@ contract Production is
     function getOrderItem(
         uint256 orderId,
         uint256 itemIndex
-    ) external view returns (string memory productUuid, uint256 quantity) {
+    ) external view returns (bytes16 productUuid, uint256 quantity) {
         OrderItem storage item = _orderItems[orderId][itemIndex];
         return (item.productUuid, item.quantity);
     }
@@ -569,6 +584,35 @@ contract Production is
         return
             interfaceId == type(IERC1155Receiver).interfaceId ||
             super.supportsInterface(interfaceId);
+    }
+
+    // ─── ERC2771 context overrides ──────────────────────────────────────
+
+    function _msgSender()
+        internal
+        view
+        override(ContextUpgradeable, ERC2771ContextUpgradeable)
+        returns (address)
+    {
+        return ERC2771ContextUpgradeable._msgSender();
+    }
+
+    function _msgData()
+        internal
+        view
+        override(ContextUpgradeable, ERC2771ContextUpgradeable)
+        returns (bytes calldata)
+    {
+        return ERC2771ContextUpgradeable._msgData();
+    }
+
+    function _contextSuffixLength()
+        internal
+        view
+        override(ContextUpgradeable, ERC2771ContextUpgradeable)
+        returns (uint256)
+    {
+        return ERC2771ContextUpgradeable._contextSuffixLength();
     }
 
     // ─── UUPS ───────────────────────────────────────────────────────────

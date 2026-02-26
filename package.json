@@ -11,7 +11,9 @@
     "upgrade:entity:testnet": "npx hardhat ignition deploy --network baseSepolia --parameters ignition/parameters/baseSepolia.json ignition/modules/UpgradeEntity.ts",
     "upgrade:entity:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/UpgradeEntity.ts",
     "upgrade:production:testnet": "npx hardhat ignition deploy --network baseSepolia --parameters ignition/parameters/baseSepolia.json ignition/modules/UpgradeProduction.ts",
-    "upgrade:production:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/UpgradeProduction.ts"
+    "upgrade:production:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/UpgradeProduction.ts",
+    "upgrade:product:testnet": "npx hardhat ignition deploy --network baseSepolia --parameters ignition/parameters/baseSepolia.json ignition/modules/UpgradeProduct.ts",
+    "upgrade:product:mainnet": "npx hardhat ignition deploy --network baseMainnet --parameters ignition/parameters/baseMainnet.json ignition/modules/UpgradeProduct.ts"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-ethers": "^4.0.4",

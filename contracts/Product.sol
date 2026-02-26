@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import "@openzeppelin/contracts-upgradeable/token/ERC721/ERC721Upgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/metatx/ERC2771ContextUpgradeable.sol";
+import "./IEntity.sol";
+import "./IProduct.sol";
+
+/// @title Product
+/// @notice Soulbound ERC721 registry of on-chain products.
+///         Each product is a non-transferable NFT minted to an EntityAccount.
+///         tokenId = uint256(uint128(productUuid)) where productUuid is bytes16.
+contract Product is
+    ERC721Upgradeable,
+    OwnableUpgradeable,
+    UUPSUpgradeable,
+    ERC2771ContextUpgradeable,
+    IProduct
+{
+    // ─── Errors ──────────────────────────────────────────────────────────
+
+    error NotEntityOwner();
+    error ProductAlreadyRegistered();
+    error SoulboundTransferDisabled();
+
+    // ─── State variables (append-only for upgrade safety) ───────────────
+
+    IEntity public entityContract;
+    mapping(uint256 => string) private _metadataUris;
+    mapping(uint256 => address) private _productEntity;
+    // ---- future state variables go below this line ----
+
+    // ─── Events ─────────────────────────────────────────────────────────
+
+    event ProductRegistered(
+        address indexed entity,
+        bytes16 indexed productUuid,
+        string name,
+        string metadataUri
+    );
+
+    event ProductMetadataUpdated(
+        address indexed entity,
+        bytes16 indexed productUuid,
+        string name,
+        string metadataUri
+    );
+
+    // ─── Modifiers ──────────────────────────────────────────────────────
+
+    modifier onlyEntityOwner(address entity) {
+        if (entityContract.ownerOfEntity(entity) != _msgSender())
+            revert NotEntityOwner();
+        _;
+    }
+
+    // ─── Constructor / Initializer ──────────────────────────────────────
+
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor(
+        address trustedForwarder_
+    ) ERC2771ContextUpgradeable(trustedForwarder_) {
+        _disableInitializers();
+    }
+
+    function initialize(address _entityContract) public initializer {
+        __ERC721_init("SupplyChainProduct", "SCP");
+        __Ownable_init(_msgSender());
+        __UUPSUpgradeable_init();
+        entityContract = IEntity(_entityContract);
+    }
+
+    // ─── Product Registration ───────────────────────────────────────────
+
+    /// @notice Register a product on-chain. Mints a soulbound NFT to the
+    ///         entity's EntityAccount contract.
+    /// @param entity The EntityAccount address that owns this product.
+    /// @param productUuid The product's UUID as bytes16.
+    /// @param name Product name (emitted in event for indexer).
+    /// @param metadataUri IPFS URI pointing to product metadata JSON.
+    function registerProduct(
+        address entity,
+        bytes16 productUuid,
+        string calldata name,
+        string calldata metadataUri
+    ) external onlyEntityOwner(entity) {
+        uint256 tokenId = uint256(uint128(productUuid));
+        if (_ownerOf(tokenId) != address(0)) revert ProductAlreadyRegistered();
+
+        // Use _mint (not _safeMint) — EntityAccount is a known contract
+        _mint(entity, tokenId);
+        _metadataUris[tokenId] = metadataUri;
+        _productEntity[tokenId] = entity;
+
+        emit ProductRegistered(entity, productUuid, name, metadataUri);
+    }
+
+    /// @notice Update product metadata. Only the entity owner can call this.
+    /// @param entity The EntityAccount address that owns this product.
+    /// @param productUuid The product's UUID as bytes16.
+    /// @param name Updated product name (emitted in event for indexer).
+    /// @param metadataUri Updated IPFS URI.
+    function updateProductMetadata(
+        address entity,
+        bytes16 productUuid,
+        string calldata name,
+        string calldata metadataUri
+    ) external onlyEntityOwner(entity) {
+        uint256 tokenId = uint256(uint128(productUuid));
+        require(_ownerOf(tokenId) == entity, "Product not owned by entity");
+
+        _metadataUris[tokenId] = metadataUri;
+
+        emit ProductMetadataUpdated(entity, productUuid, name, metadataUri);
+    }
+
+    // ─── View functions ─────────────────────────────────────────────────
+
+    /// @notice Check if a product UUID is registered on-chain.
+    function isRegisteredProduct(
+        bytes16 productUuid
+    ) external view override returns (bool) {
+        return _ownerOf(uint256(uint128(productUuid))) != address(0);
+    }
+
+    /// @notice Returns the EntityAccount address that owns a product token.
+    function productEntity(
+        uint256 tokenId
+    ) external view override returns (address) {
+        return _productEntity[tokenId];
+    }
+
+    /// @notice ERC721 tokenURI override — returns the product's metadata URI.
+    function tokenURI(
+        uint256 tokenId
+    ) public view override returns (string memory) {
+        _requireOwned(tokenId);
+        return _metadataUris[tokenId];
+    }
+
+    // ─── Soulbound enforcement ──────────────────────────────────────────
+
+    /// @dev Override _update to prevent transfers. Only minting (from == address(0)) is allowed.
+    function _update(
+        address to,
+        uint256 tokenId,
+        address auth
+    ) internal override returns (address) {
+        address from = _ownerOf(tokenId);
+        if (from != address(0)) revert SoulboundTransferDisabled();
+        return super._update(to, tokenId, auth);
+    }
+
+    // ─── ERC2771 context overrides ──────────────────────────────────────
+
+    function _msgSender()
+        internal
+        view
+        override(ContextUpgradeable, ERC2771ContextUpgradeable)
+        returns (address)
+    {
+        return ERC2771ContextUpgradeable._msgSender();
+    }
+
+    function _msgData()
+        internal
+        view
+        override(ContextUpgradeable, ERC2771ContextUpgradeable)
+        returns (bytes calldata)
+    {
+        return ERC2771ContextUpgradeable._msgData();
+    }
+
+    function _contextSuffixLength()
+        internal
+        view
+        override(ContextUpgradeable, ERC2771ContextUpgradeable)
+        returns (uint256)
+    {
+        return ERC2771ContextUpgradeable._contextSuffixLength();
+    }
+
+    // ─── UUPS ───────────────────────────────────────────────────────────
+
+    function _authorizeUpgrade(
+        address newImplementation
+    ) internal override onlyOwner {}
+}

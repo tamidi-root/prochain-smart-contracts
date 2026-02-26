@@ -3,9 +3,15 @@
     "escrowTimeout": 259200
   },
   "UpgradeEntityModule": {
-    "entityProxyAddress": ""
+    "entityProxyAddress": "",
+    "forwarderAddress": ""
   },
   "UpgradeProductionModule": {
-    "productionProxyAddress": ""
+    "productionProxyAddress": "",
+    "forwarderAddress": ""
+  },
+  "UpgradeProductModule": {
+    "productProxyAddress": "",
+    "forwarderAddress": ""
   }
 }

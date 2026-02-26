@@ -5,18 +5,34 @@ const { ethers } = await network.connect();
 
 const THREE_DAYS = 3 * 24 * 60 * 60;
 
+// ─── UUID helpers ───────────────────────────────────────────────────
+
+function uuidToBytes16(uuid: string): string {
+  return "0x" + uuid.replace(/-/g, "");
+}
+
+function uuidToTokenId(uuid: string): bigint {
+  return BigInt(uuidToBytes16(uuid));
+}
+
 // ─── Deployment helpers ──────────────────────────────────────────────
 
 async function deployContracts() {
   const [owner, consumerOwner, supplierOwner, other] =
     await ethers.getSigners();
 
+  // Deploy ERC2771Forwarder
+  const forwarder = await ethers.deployContract("ForwarderHelper", [
+    "SupplyChainForwarder",
+  ]);
+  const forwarderAddr = await forwarder.getAddress();
+
   // Deploy EntityAccount implementation
   const entityAccountImpl = await ethers.deployContract("EntityAccount");
 
   // Deploy Entity behind UUPS proxy
   const Entity = await ethers.getContractFactory("Entity");
-  const entityImpl = await Entity.deploy();
+  const entityImpl = await Entity.deploy(forwarderAddr);
   const entityInitData = Entity.interface.encodeFunctionData("initialize", [
     await entityAccountImpl.getAddress(),
   ]);
@@ -26,12 +42,28 @@ async function deployContracts() {
   ]);
   const entity = Entity.attach(await entityProxy.getAddress());
 
+  // Deploy Product behind UUPS proxy
+  const Product = await ethers.getContractFactory("Product");
+  const productImpl = await Product.deploy(forwarderAddr);
+  const productInitData = Product.interface.encodeFunctionData("initialize", [
+    await entityProxy.getAddress(),
+  ]);
+  const productProxy = await ethers.deployContract("UUPSProxy", [
+    await productImpl.getAddress(),
+    productInitData,
+  ]);
+  const product = Product.attach(await productProxy.getAddress());
+
   // Deploy Production behind UUPS proxy
   const Production = await ethers.getContractFactory("Production");
-  const productionImpl = await Production.deploy();
+  const productionImpl = await Production.deploy(forwarderAddr);
   const productionInitData = Production.interface.encodeFunctionData(
     "initialize",
-    [await entityProxy.getAddress(), THREE_DAYS]
+    [
+      await entityProxy.getAddress(),
+      await productProxy.getAddress(),
+      THREE_DAYS,
+    ]
   );
   const productionProxy = await ethers.deployContract("UUPSProxy", [
     await productionImpl.getAddress(),
@@ -39,19 +71,42 @@ async function deployContracts() {
   ]);
   const production = Production.attach(await productionProxy.getAddress());
 
-  return { entity, production, owner, consumerOwner, supplierOwner, other };
+  return {
+    entity,
+    product,
+    production,
+    forwarder,
+    owner,
+    consumerOwner,
+    supplierOwner,
+    other,
+  };
 }
 
-async function registerEntity(entity: any, signer: any, metadataUri: string) {
+async function registerEntity(
+  entity: any,
+  signer: any,
+  name: string,
+  metadataUri: string
+) {
   const entityAddress = await entity
     .connect(signer)
-    .register.staticCall(metadataUri);
-  await entity.connect(signer).register(metadataUri);
+    .register.staticCall(name, metadataUri);
+  await entity.connect(signer).register(name, metadataUri);
   return entityAddress;
 }
 
-function batchTokenId(productionUuid: string): bigint {
-  return BigInt(ethers.solidityPackedKeccak256(["string"], [productionUuid]));
+async function registerProduct(
+  product: any,
+  signer: any,
+  entity: string,
+  productUuid: string,
+  name: string,
+  metadataUri: string
+) {
+  await product
+    .connect(signer)
+    .registerProduct(entity, uuidToBytes16(productUuid), name, metadataUri);
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────
@@ -62,6 +117,13 @@ describe("Production", function () {
       const { entity, production } = await deployContracts();
       expect(await production.entityContract()).to.equal(
         await entity.getAddress()
+      );
+    });
+
+    it("Should set the correct product contract", async function () {
+      const { product, production } = await deployContracts();
+      expect(await production.productContract()).to.equal(
+        await product.getAddress()
       );
     });
 
@@ -79,23 +141,43 @@ describe("Production", function () {
       const { production } = await deployContracts();
       expect(await production.nextFulfillmentId()).to.equal(1n);
     });
+
+    it("Should set the trusted forwarder", async function () {
+      const { production, forwarder } = await deployContracts();
+      expect(await production.trustedForwarder()).to.equal(
+        await forwarder.getAddress()
+      );
+    });
   });
 
   describe("produce()", function () {
     it("Should mint batch tokens to the entity account", async function () {
-      const { entity, production, supplierOwner } = await deployContracts();
+      const { entity, product, production, supplierOwner } =
+        await deployContracts();
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
 
-      const tokenId = batchTokenId("batch-001");
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
+      const tokenId = uuidToTokenId(productionUuid);
 
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "batch-001",
-        productUuid: "flour",
+        productionUuid: uuidToBytes16(productionUuid),
+        productUuid: uuidToBytes16(productUuid),
         quantity: 200,
         inputTokenIds: [],
         inputAmounts: [],
@@ -107,20 +189,33 @@ describe("Production", function () {
     });
 
     it("Should emit ProductionExecuted event", async function () {
-      const { entity, production, supplierOwner } = await deployContracts();
+      const { entity, product, production, supplierOwner } =
+        await deployContracts();
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
 
-      const tokenId = batchTokenId("batch-001");
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
+      const tokenId = uuidToTokenId(productionUuid);
 
       await expect(
         production.connect(supplierOwner).produce({
           entity: supplier,
-          productionUuid: "batch-001",
-          productUuid: "flour",
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
           quantity: 200,
           inputTokenIds: [],
           inputAmounts: [],
@@ -132,8 +227,8 @@ describe("Production", function () {
         .withArgs(
           tokenId,
           supplier,
-          "batch-001",
-          "flour",
+          uuidToBytes16(productionUuid),
+          uuidToBytes16(productUuid),
           200,
           [],
           [],
@@ -142,50 +237,91 @@ describe("Production", function () {
     });
 
     it("Should burn inputs and mint output (ingredient consumption)", async function () {
-      const { entity, production, supplierOwner } = await deployContracts();
+      const { entity, product, production, supplierOwner } =
+        await deployContracts();
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
 
-      // First produce ingredients
+      // Register products
+      const wheatProductUuid = "550e8400-e29b-41d4-a716-446655440010";
+      const waterProductUuid = "550e8400-e29b-41d4-a716-446655440011";
+      const flourProductUuid = "550e8400-e29b-41d4-a716-446655440012";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        wheatProductUuid,
+        "Wheat",
+        "ipfs://wheat"
+      );
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        waterProductUuid,
+        "Water",
+        "ipfs://water"
+      );
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        flourProductUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      // Produce ingredients
+      const wheatBatchUuid = "770e8400-e29b-41d4-a716-446655440001";
+      const waterBatchUuid = "770e8400-e29b-41d4-a716-446655440002";
+      const flourBatchUuid = "770e8400-e29b-41d4-a716-446655440003";
+
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "wheat-batch",
-        productUuid: "wheat",
+        productionUuid: uuidToBytes16(wheatBatchUuid),
+        productUuid: uuidToBytes16(wheatProductUuid),
         quantity: 100,
         inputTokenIds: [],
         inputAmounts: [],
         inputIngredientUuids: [],
-        metadataUri: "ipfs://wheat",
+        metadataUri: "ipfs://wheat-batch",
       });
 
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "water-batch",
-        productUuid: "water",
+        productionUuid: uuidToBytes16(waterBatchUuid),
+        productUuid: uuidToBytes16(waterProductUuid),
         quantity: 50,
         inputTokenIds: [],
         inputAmounts: [],
         inputIngredientUuids: [],
-        metadataUri: "ipfs://water",
+        metadataUri: "ipfs://water-batch",
       });
 
-      const wheatToken = batchTokenId("wheat-batch");
-      const waterToken = batchTokenId("water-batch");
-      const flourToken = batchTokenId("flour-batch");
+      const wheatToken = uuidToTokenId(wheatBatchUuid);
+      const waterToken = uuidToTokenId(waterBatchUuid);
+      const flourToken = uuidToTokenId(flourBatchUuid);
+      const ingredientWheat = uuidToBytes16(
+        "880e8400-e29b-41d4-a716-446655440001"
+      );
+      const ingredientWater = uuidToBytes16(
+        "880e8400-e29b-41d4-a716-446655440002"
+      );
 
       // Produce flour consuming wheat and water
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "flour-batch",
-        productUuid: "flour",
+        productionUuid: uuidToBytes16(flourBatchUuid),
+        productUuid: uuidToBytes16(flourProductUuid),
         quantity: 80,
         inputTokenIds: [wheatToken, waterToken],
         inputAmounts: [100, 50],
-        inputIngredientUuids: ["ingredient-wheat", "ingredient-water"],
-        metadataUri: "ipfs://flour",
+        inputIngredientUuids: [ingredientWheat, ingredientWater],
+        metadataUri: "ipfs://flour-batch",
       });
 
       expect(await production.balanceOf(supplier, wheatToken)).to.equal(0n);
@@ -193,20 +329,103 @@ describe("Production", function () {
       expect(await production.balanceOf(supplier, flourToken)).to.equal(80n);
     });
 
-    it("Should revert if caller is not entity owner", async function () {
-      const { entity, production, supplierOwner, other } =
+    it("Should revert if product is not registered on-chain", async function () {
+      const { entity, production, supplierOwner } = await deployContracts();
+      const supplier = await registerEntity(
+        entity,
+        supplierOwner,
+        "Supplier",
+        "ipfs://supplier"
+      );
+
+      const unregisteredProductUuid = "550e8400-e29b-41d4-a716-446655440099";
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440099";
+
+      await expect(
+        production.connect(supplierOwner).produce({
+          entity: supplier,
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(unregisteredProductUuid),
+          quantity: 100,
+          inputTokenIds: [],
+          inputAmounts: [],
+          inputIngredientUuids: [],
+          metadataUri: "ipfs://QmTracking",
+        })
+      ).to.be.revertedWithCustomError(production, "ProductNotRegistered");
+    });
+
+    it("Should revert if product is not owned by entity", async function () {
+      const { entity, product, production, supplierOwner, consumerOwner } =
         await deployContracts();
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+      const consumer = await registerEntity(
+        entity,
+        consumerOwner,
+        "Consumer",
+        "ipfs://consumer"
+      );
+
+      // Register product under consumer entity
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        consumerOwner,
+        consumer,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      // Try to produce under supplier entity using consumer's product
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
+
+      await expect(
+        production.connect(supplierOwner).produce({
+          entity: supplier,
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
+          quantity: 100,
+          inputTokenIds: [],
+          inputAmounts: [],
+          inputIngredientUuids: [],
+          metadataUri: "ipfs://QmTracking",
+        })
+      ).to.be.revertedWithCustomError(production, "ProductNotOwnedByEntity");
+    });
+
+    it("Should revert if caller is not entity owner", async function () {
+      const { entity, product, production, supplierOwner, other } =
+        await deployContracts();
+      const supplier = await registerEntity(
+        entity,
+        supplierOwner,
+        "Supplier",
+        "ipfs://supplier"
+      );
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
 
       await expect(
         production.connect(other).produce({
           entity: supplier,
-          productionUuid: "batch-001",
-          productUuid: "flour",
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
           quantity: 200,
           inputTokenIds: [],
           inputAmounts: [],
@@ -217,18 +436,32 @@ describe("Production", function () {
     });
 
     it("Should revert if input arrays length mismatch", async function () {
-      const { entity, production, supplierOwner } = await deployContracts();
+      const { entity, product, production, supplierOwner } =
+        await deployContracts();
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
 
       await expect(
         production.connect(supplierOwner).produce({
           entity: supplier,
-          productionUuid: "batch-001",
-          productUuid: "flour",
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
           quantity: 200,
           inputTokenIds: [1n],
           inputAmounts: [],
@@ -239,18 +472,32 @@ describe("Production", function () {
     });
 
     it("Should revert if quantity is zero", async function () {
-      const { entity, production, supplierOwner } = await deployContracts();
+      const { entity, product, production, supplierOwner } =
+        await deployContracts();
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
 
       await expect(
         production.connect(supplierOwner).produce({
           entity: supplier,
-          productionUuid: "batch-001",
-          productUuid: "flour",
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
           quantity: 0,
           inputTokenIds: [],
           inputAmounts: [],
@@ -268,45 +515,51 @@ describe("Production", function () {
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
+      const sugarUuid = "550e8400-e29b-41d4-a716-446655440002";
 
       const orderId = await production
         .connect(consumerOwner)
         .createOrder.staticCall({
           consumer,
           supplier,
-          orderUuid: "ord-001",
-          productUuids: ["flour", "sugar"],
+          orderUuid: uuidToBytes16(orderUuid),
+          productUuids: [uuidToBytes16(flourUuid), uuidToBytes16(sugarUuid)],
           quantities: [200n, 50n],
         });
 
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: "ord-001",
-        productUuids: ["flour", "sugar"],
+        orderUuid: uuidToBytes16(orderUuid),
+        productUuids: [uuidToBytes16(flourUuid), uuidToBytes16(sugarUuid)],
         quantities: [200n, 50n],
       });
 
       const order = await production.getOrder(orderId);
       expect(order.consumer).to.equal(consumer);
       expect(order.supplier).to.equal(supplier);
-      expect(order.orderUuid).to.equal("ord-001");
+      expect(order.orderUuid).to.equal(uuidToBytes16(orderUuid));
       expect(order.itemCount).to.equal(2n);
       expect(order.status).to.equal(0n); // Open
 
       const item0 = await production.getOrderItem(orderId, 0);
-      expect(item0.productUuid).to.equal("flour");
+      expect(item0.productUuid).to.equal(uuidToBytes16(flourUuid));
       expect(item0.quantity).to.equal(200n);
 
       const item1 = await production.getOrderItem(orderId, 1);
-      expect(item1.productUuid).to.equal("sugar");
+      expect(item1.productUuid).to.equal(uuidToBytes16(sugarUuid));
       expect(item1.quantity).to.equal(50n);
     });
 
@@ -316,25 +569,37 @@ describe("Production", function () {
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
 
       await expect(
         production.connect(consumerOwner).createOrder({
           consumer,
           supplier,
-          orderUuid: "ord-001",
-          productUuids: ["flour"],
+          orderUuid: uuidToBytes16(orderUuid),
+          productUuids: [uuidToBytes16(flourUuid)],
           quantities: [100n],
         })
       )
         .to.emit(production, "OrderCreated")
-        .withArgs(0n, consumer, supplier, "ord-001", ["flour"], [100n]);
+        .withArgs(
+          0n,
+          consumer,
+          supplier,
+          uuidToBytes16(orderUuid),
+          [uuidToBytes16(flourUuid)],
+          [100n]
+        );
     });
 
     it("Should revert if supplier is not registered", async function () {
@@ -343,15 +608,19 @@ describe("Production", function () {
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
+
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
 
       await expect(
         production.connect(consumerOwner).createOrder({
           consumer,
           supplier: other.address,
-          orderUuid: "ord-001",
-          productUuids: ["flour"],
+          orderUuid: uuidToBytes16(orderUuid),
+          productUuids: [uuidToBytes16(flourUuid)],
           quantities: [100n],
         })
       ).to.be.revertedWithCustomError(production, "SupplierNotRegistered");
@@ -363,20 +632,25 @@ describe("Production", function () {
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
 
       await expect(
         production.connect(other).createOrder({
           consumer,
           supplier,
-          orderUuid: "ord-001",
-          productUuids: ["flour"],
+          orderUuid: uuidToBytes16(orderUuid),
+          productUuids: [uuidToBytes16(flourUuid)],
           quantities: [100n],
         })
       ).to.be.revertedWithCustomError(production, "NotEntityOwner");
@@ -384,26 +658,54 @@ describe("Production", function () {
   });
 
   describe("Fulfillment flow", function () {
+    // UUIDs for test fixtures
+    const flourProductUuid = "550e8400-e29b-41d4-a716-446655440001";
+    const sugarProductUuid = "550e8400-e29b-41d4-a716-446655440002";
+    const flourBatchUuid = "660e8400-e29b-41d4-a716-446655440001";
+    const sugarBatchUuid = "660e8400-e29b-41d4-a716-446655440002";
+    const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+
     async function setupOrderWithProduction() {
       const contracts = await deployContracts();
-      const { entity, production, consumerOwner, supplierOwner } = contracts;
+      const { entity, product, production, consumerOwner, supplierOwner } =
+        contracts;
 
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
+      );
+
+      // Register products
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        flourProductUuid,
+        "Flour",
+        "ipfs://flour-product"
+      );
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        sugarProductUuid,
+        "Sugar",
+        "ipfs://sugar-product"
       );
 
       // Produce tokens
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "flour-batch-01",
-        productUuid: "flour",
+        productionUuid: uuidToBytes16(flourBatchUuid),
+        productUuid: uuidToBytes16(flourProductUuid),
         quantity: 200,
         inputTokenIds: [],
         inputAmounts: [],
@@ -413,8 +715,8 @@ describe("Production", function () {
 
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "sugar-batch-01",
-        productUuid: "sugar",
+        productionUuid: uuidToBytes16(sugarBatchUuid),
+        productUuid: uuidToBytes16(sugarProductUuid),
         quantity: 50,
         inputTokenIds: [],
         inputAmounts: [],
@@ -428,21 +730,27 @@ describe("Production", function () {
         .createOrder.staticCall({
           consumer,
           supplier,
-          orderUuid: "ord-001",
-          productUuids: ["flour", "sugar"],
+          orderUuid: uuidToBytes16(orderUuid),
+          productUuids: [
+            uuidToBytes16(flourProductUuid),
+            uuidToBytes16(sugarProductUuid),
+          ],
           quantities: [200n, 50n],
         });
 
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: "ord-001",
-        productUuids: ["flour", "sugar"],
+        orderUuid: uuidToBytes16(orderUuid),
+        productUuids: [
+          uuidToBytes16(flourProductUuid),
+          uuidToBytes16(sugarProductUuid),
+        ],
         quantities: [200n, 50n],
       });
 
-      const flourToken = batchTokenId("flour-batch-01");
-      const sugarToken = batchTokenId("sugar-batch-01");
+      const flourToken = uuidToTokenId(flourBatchUuid);
+      const sugarToken = uuidToTokenId(sugarBatchUuid);
 
       return {
         ...contracts,
@@ -905,19 +1213,24 @@ describe("Production", function () {
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
+
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
 
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: "ord-001",
-        productUuids: ["flour"],
+        orderUuid: uuidToBytes16(orderUuid),
+        productUuids: [uuidToBytes16(flourUuid)],
         quantities: [100n],
       });
 
@@ -928,24 +1241,36 @@ describe("Production", function () {
     });
 
     it("Should auto-reject pending fulfillment when cancelling", async function () {
-      const { entity, production, consumerOwner, supplierOwner } =
+      const { entity, product, production, consumerOwner, supplierOwner } =
         await deployContracts();
       const consumer = await registerEntity(
         entity,
         consumerOwner,
+        "Consumer",
         "ipfs://consumer"
       );
       const supplier = await registerEntity(
         entity,
         supplierOwner,
+        "Supplier",
         "ipfs://supplier"
       );
 
-      // Produce
+      const flourProductUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        flourProductUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const flourBatchUuid = "660e8400-e29b-41d4-a716-446655440001";
       await production.connect(supplierOwner).produce({
         entity: supplier,
-        productionUuid: "flour-batch",
-        productUuid: "flour",
+        productionUuid: uuidToBytes16(flourBatchUuid),
+        productUuid: uuidToBytes16(flourProductUuid),
         quantity: 100,
         inputTokenIds: [],
         inputAmounts: [],
@@ -953,16 +1278,16 @@ describe("Production", function () {
         metadataUri: "ipfs://flour",
       });
 
-      // Create order and propose fulfillment
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: "ord-001",
-        productUuids: ["flour"],
+        orderUuid: uuidToBytes16(orderUuid),
+        productUuids: [uuidToBytes16(flourProductUuid)],
         quantities: [100n],
       });
 
-      const flourToken = batchTokenId("flour-batch");
+      const flourToken = uuidToTokenId(flourBatchUuid);
       await production
         .connect(supplierOwner)
         .proposeFulfillment(supplier, 0n, [flourToken], [100n], [1n]);
@@ -1001,27 +1326,51 @@ describe("Production", function () {
   });
 
   describe("Full end-to-end flow", function () {
-    it("Should complete: register → produce → order → fulfill → accept → consume", async function () {
-      const { entity, production, consumerOwner, supplierOwner } =
+    it("Should complete: register → product → produce → order → fulfill → accept → consume", async function () {
+      const { entity, product, production, consumerOwner, supplierOwner } =
         await deployContracts();
 
       // 1. Register entities
       const flourMill = await registerEntity(
         entity,
         supplierOwner,
+        "Flour Mill",
         "ipfs://flour-mill"
       );
       const bakery = await registerEntity(
         entity,
         consumerOwner,
+        "Bakery",
         "ipfs://bakery"
       );
 
-      // 2. Supplier produces flour
+      // 2. Register products on-chain
+      const flourProductUuid = "550e8400-e29b-41d4-a716-446655440001";
+      const breadProductUuid = "550e8400-e29b-41d4-a716-446655440002";
+
+      await registerProduct(
+        product,
+        supplierOwner,
+        flourMill,
+        flourProductUuid,
+        "Flour",
+        "ipfs://flour-product"
+      );
+      await registerProduct(
+        product,
+        consumerOwner,
+        bakery,
+        breadProductUuid,
+        "Bread",
+        "ipfs://bread-product"
+      );
+
+      // 3. Supplier produces flour
+      const flourBatchUuid = "660e8400-e29b-41d4-a716-446655440001";
       await production.connect(supplierOwner).produce({
         entity: flourMill,
-        productionUuid: "flour-batch-99",
-        productUuid: "flour",
+        productionUuid: uuidToBytes16(flourBatchUuid),
+        productUuid: uuidToBytes16(flourProductUuid),
         quantity: 200,
         inputTokenIds: [],
         inputAmounts: [],
@@ -1029,19 +1378,20 @@ describe("Production", function () {
         metadataUri: "ipfs://QmFlourTracking",
       });
 
-      const flourToken = batchTokenId("flour-batch-99");
+      const flourToken = uuidToTokenId(flourBatchUuid);
       expect(await production.balanceOf(flourMill, flourToken)).to.equal(200n);
 
-      // 3. Consumer creates order
+      // 4. Consumer creates order
+      const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
       await production.connect(consumerOwner).createOrder({
         consumer: bakery,
         supplier: flourMill,
-        orderUuid: "ord-550e8400",
-        productUuids: ["flour"],
+        orderUuid: uuidToBytes16(orderUuid),
+        productUuids: [uuidToBytes16(flourProductUuid)],
         quantities: [200n],
       });
 
-      // 4. Supplier proposes fulfillment
+      // 5. Supplier proposes fulfillment
       await production
         .connect(supplierOwner)
         .proposeFulfillment(flourMill, 0n, [flourToken], [200n], [1n]);
@@ -1052,7 +1402,7 @@ describe("Production", function () {
         200n
       );
 
-      // 5. Consumer accepts
+      // 6. Consumer accepts
       await production
         .connect(consumerOwner)
         .acceptFulfillment(bakery, 1n);
@@ -1060,25 +1410,129 @@ describe("Production", function () {
       // Bakery now has flour tokens
       expect(await production.balanceOf(bakery, flourToken)).to.equal(200n);
 
-      // 6. Bakery consumes flour to produce bread
+      // 7. Bakery consumes flour to produce bread
+      const breadBatchUuid = "660e8400-e29b-41d4-a716-446655440002";
+      const ingredientFlour = uuidToBytes16(
+        "880e8400-e29b-41d4-a716-446655440001"
+      );
+
       await production.connect(consumerOwner).produce({
         entity: bakery,
-        productionUuid: "bread-batch-01",
-        productUuid: "bread",
+        productionUuid: uuidToBytes16(breadBatchUuid),
+        productUuid: uuidToBytes16(breadProductUuid),
         quantity: 50,
         inputTokenIds: [flourToken],
         inputAmounts: [200n],
-        inputIngredientUuids: ["ingredient-flour"],
+        inputIngredientUuids: [ingredientFlour],
         metadataUri: "ipfs://QmBreadTracking",
       });
 
-      const breadToken = batchTokenId("bread-batch-01");
+      const breadToken = uuidToTokenId(breadBatchUuid);
       expect(await production.balanceOf(bakery, flourToken)).to.equal(0n);
       expect(await production.balanceOf(bakery, breadToken)).to.equal(50n);
 
       // Order should be fulfilled
       const order = await production.getOrder(0n);
       expect(order.status).to.equal(2n); // Fulfilled
+    });
+  });
+
+  describe("ERC2771 Meta-transactions", function () {
+    it("Should produce via meta-transaction", async function () {
+      const {
+        entity,
+        product,
+        production,
+        forwarder,
+        supplierOwner,
+      } = await deployContracts();
+
+      const supplier = await registerEntity(
+        entity,
+        supplierOwner,
+        "Supplier",
+        "ipfs://supplier"
+      );
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(
+        product,
+        supplierOwner,
+        supplier,
+        productUuid,
+        "Flour",
+        "ipfs://flour"
+      );
+
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
+      const productionAddr = await production.getAddress();
+      const forwarderAddr = await forwarder.getAddress();
+
+      const calldata = production.interface.encodeFunctionData("produce", [
+        {
+          entity: supplier,
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
+          quantity: 100,
+          inputTokenIds: [],
+          inputAmounts: [],
+          inputIngredientUuids: [],
+          metadataUri: "ipfs://QmMeta",
+        },
+      ]);
+
+      const nonce = await forwarder.nonces(supplierOwner.address);
+      const block = await ethers.provider.getBlock("latest");
+      const deadline = block!.timestamp + 3600;
+
+      const domain = {
+        name: "SupplyChainForwarder",
+        version: "1",
+        chainId: (await ethers.provider.getNetwork()).chainId,
+        verifyingContract: forwarderAddr,
+      };
+
+      const types = {
+        ForwardRequest: [
+          { name: "from", type: "address" },
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "gas", type: "uint256" },
+          { name: "nonce", type: "uint256" },
+          { name: "deadline", type: "uint48" },
+          { name: "data", type: "bytes" },
+        ],
+      };
+
+      const value = {
+        from: supplierOwner.address,
+        to: productionAddr,
+        value: 0n,
+        gas: 500000n,
+        nonce: nonce,
+        deadline: deadline,
+        data: calldata,
+      };
+
+      const signature = await supplierOwner.signTypedData(
+        domain,
+        types,
+        value
+      );
+
+      const [, , , relayer] = await ethers.getSigners();
+      await forwarder.connect(relayer).execute({
+        from: supplierOwner.address,
+        to: productionAddr,
+        value: 0n,
+        gas: 500000n,
+        deadline: deadline,
+        data: calldata,
+        signature,
+      });
+
+      const tokenId = uuidToTokenId(productionUuid);
+      expect(await production.balanceOf(supplier, tokenId)).to.equal(100n);
     });
   });
 });
