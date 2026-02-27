@@ -3,15 +3,15 @@
     "escrowTimeout": 259200
   },
   "UpgradeEntityModule": {
-    "entityProxyAddress": "",
-    "forwarderAddress": ""
+    "entityProxyAddress": "0x2fE13fB4BC4ebBaC665Aa0707AF61f87c5fF41E3",
+    "forwarderAddress": "0x325F7592Eb6ED743302BAcD72E9d4fb131b03654"
   },
   "UpgradeProductionModule": {
-    "productionProxyAddress": "",
-    "forwarderAddress": ""
+    "productionProxyAddress": "0x5CC024cd4E8a49Bc939D35e7C051f3600fadf970",
+    "forwarderAddress": "0x325F7592Eb6ED743302BAcD72E9d4fb131b03654"
   },
   "UpgradeProductModule": {
-    "productProxyAddress": "",
-    "forwarderAddress": ""
+    "productProxyAddress": "0x71298b3e69AB4228908982703dC37d60A4056b74",
+    "forwarderAddress": "0x325F7592Eb6ED743302BAcD72E9d4fb131b03654"
   }
 }
