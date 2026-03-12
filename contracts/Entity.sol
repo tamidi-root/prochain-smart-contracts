@@ -22,7 +22,7 @@ contract Entity is
     using Clones for address;
 
     address public entityAccountImplementation;
-    uint256 private _nonce;
+    mapping(bytes32 => bool) private _usedNonces;
     mapping(address => string) private _metadataUris;
     // ---- future state variables go below this line ----
 
@@ -30,12 +30,14 @@ contract Entity is
         address indexed owner,
         address indexed entity,
         string name,
-        string metadataUri
+        string metadataUri,
+        string peerUrl
     );
     event EntityMetadataUpdated(
         address indexed entity,
         string name,
-        string metadataUri
+        string metadataUri,
+        string peerUrl
     );
 
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -56,40 +58,63 @@ contract Entity is
 
     /// @notice Register a new entity. Deploys an EntityAccount clone and mints
     ///         an ERC721 NFT to the caller.
+    /// @param nonce Caller-provided nonce (UUID) used as CREATE2 salt.
     /// @param name Entity name (emitted in event for indexer).
     /// @param metadataUri IPFS URI pointing to entity metadata JSON.
+    /// @param peerUrl URL of the entity's backend peer (emitted in event for indexer).
     /// @return entity The address of the deployed EntityAccount.
     function register(
+        bytes32 nonce,
         string calldata name,
-        string calldata metadataUri
+        string calldata metadataUri,
+        string calldata peerUrl
     ) external returns (address entity) {
-        entity = entityAccountImplementation.cloneDeterministic(
-            bytes32(_nonce++)
-        );
+        require(!_usedNonces[nonce], "Nonce already used");
+        _usedNonces[nonce] = true;
+
+        entity = entityAccountImplementation.cloneDeterministic(nonce);
         EntityAccount(entity).initialize(address(this));
 
         uint256 tokenId = uint256(uint160(entity));
         _mint(_msgSender(), tokenId);
         _metadataUris[entity] = metadataUri;
 
-        emit EntityRegistered(_msgSender(), entity, name, metadataUri);
+        emit EntityRegistered(_msgSender(), entity, name, metadataUri, peerUrl);
+    }
+
+    /// @notice Predict the EntityAccount address for a given nonce.
+    /// @param nonce The nonce (UUID) that will be used as CREATE2 salt.
+    /// @return The predicted EntityAccount address.
+    function predictEntityAddress(
+        bytes32 nonce
+    ) external view returns (address) {
+        return entityAccountImplementation.predictDeterministicAddress(nonce);
+    }
+
+    /// @notice Check if a nonce has already been used for registration.
+    /// @param nonce The nonce to check.
+    /// @return True if the nonce has been used.
+    function isNonceUsed(bytes32 nonce) external view returns (bool) {
+        return _usedNonces[nonce];
     }
 
     /// @notice Update the metadata URI for an entity you own.
     /// @param entity The EntityAccount address.
     /// @param name Updated entity name (emitted in event for indexer).
     /// @param metadataUri Updated IPFS URI.
+    /// @param peerUrl Updated URL of the entity's backend peer.
     function updateMetadata(
         address entity,
         string calldata name,
-        string calldata metadataUri
+        string calldata metadataUri,
+        string calldata peerUrl
     ) external {
         require(
             ownerOf(uint256(uint160(entity))) == _msgSender(),
             "Not entity owner"
         );
         _metadataUris[entity] = metadataUri;
-        emit EntityMetadataUpdated(entity, name, metadataUri);
+        emit EntityMetadataUpdated(entity, name, metadataUri, peerUrl);
     }
 
     /// @notice Returns the owner of a given entity (EntityAccount address).

@@ -89,10 +89,11 @@ async function registerEntity(
   name: string,
   metadataUri: string
 ) {
+  const nonce = ethers.hexlify(ethers.randomBytes(32));
   const entityAddress = await entity
     .connect(signer)
-    .register.staticCall(name, metadataUri);
-  await entity.connect(signer).register(name, metadataUri);
+    .register.staticCall(nonce, name, metadataUri, "");
+  await entity.connect(signer).register(nonce, name, metadataUri, "");
   return entityAddress;
 }
 

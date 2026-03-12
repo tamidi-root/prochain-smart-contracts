@@ -3,6 +3,10 @@ import { network } from "hardhat";
 
 const { ethers } = await network.connect();
 
+function randomNonce(): string {
+  return ethers.hexlify(ethers.randomBytes(32));
+}
+
 async function deployEntity() {
   const [owner, user1, user2] = await ethers.getSigners();
 
@@ -37,12 +41,15 @@ async function registerEntity(
   entity: any,
   signer: any,
   name: string,
-  metadataUri: string
+  metadataUri: string,
+  nonce?: string,
+  peerUrl: string = ""
 ) {
+  const salt = nonce || randomNonce();
   const entityAddress = await entity
     .connect(signer)
-    .register.staticCall(name, metadataUri);
-  const tx = await entity.connect(signer).register(name, metadataUri);
+    .register.staticCall(salt, name, metadataUri, peerUrl);
+  const tx = await entity.connect(signer).register(salt, name, metadataUri, peerUrl);
   await tx.wait();
   return entityAddress;
 }
@@ -143,22 +150,82 @@ describe("Entity", function () {
 
     it("Should emit EntityRegistered event with name", async function () {
       const { entity, user1 } = await deployEntity();
+      const nonce = randomNonce();
 
       // Get predicted address via staticCall
       const entityAddress = await entity
         .connect(user1)
-        .register.staticCall("Test Entity", "ipfs://QmTest");
+        .register.staticCall(nonce, "Test Entity", "ipfs://QmTest", "");
 
       await expect(
-        entity.connect(user1).register("Test Entity", "ipfs://QmTest")
+        entity.connect(user1).register(nonce, "Test Entity", "ipfs://QmTest", "")
       )
         .to.emit(entity, "EntityRegistered")
         .withArgs(
           user1.address,
           entityAddress,
           "Test Entity",
-          "ipfs://QmTest"
+          "ipfs://QmTest",
+          ""
         );
+    });
+
+    it("Should revert when using the same nonce twice", async function () {
+      const { entity, user1 } = await deployEntity();
+      const nonce = randomNonce();
+
+      await registerEntity(entity, user1, "First", "ipfs://QmFirst", nonce);
+
+      await expect(
+        entity.connect(user1).register(nonce, "Second", "ipfs://QmSecond", "")
+      ).to.be.revertedWith("Nonce already used");
+    });
+  });
+
+  describe("predictEntityAddress", function () {
+    it("Should predict the correct address before registration", async function () {
+      const { entity, user1 } = await deployEntity();
+      const nonce = randomNonce();
+
+      const predicted = await entity.predictEntityAddress(nonce);
+      const actual = await registerEntity(
+        entity,
+        user1,
+        "Predicted",
+        "ipfs://QmPredicted",
+        nonce
+      );
+
+      expect(predicted).to.equal(actual);
+    });
+
+    it("Should return different addresses for different nonces", async function () {
+      const { entity } = await deployEntity();
+      const nonce1 = randomNonce();
+      const nonce2 = randomNonce();
+
+      const addr1 = await entity.predictEntityAddress(nonce1);
+      const addr2 = await entity.predictEntityAddress(nonce2);
+
+      expect(addr1).to.not.equal(addr2);
+    });
+  });
+
+  describe("isNonceUsed", function () {
+    it("Should return false for unused nonce", async function () {
+      const { entity } = await deployEntity();
+      const nonce = randomNonce();
+
+      expect(await entity.isNonceUsed(nonce)).to.equal(false);
+    });
+
+    it("Should return true after nonce is used for registration", async function () {
+      const { entity, user1 } = await deployEntity();
+      const nonce = randomNonce();
+
+      await registerEntity(entity, user1, "Entity", "ipfs://QmEntity", nonce);
+
+      expect(await entity.isNonceUsed(nonce)).to.equal(true);
     });
   });
 
@@ -175,7 +242,7 @@ describe("Entity", function () {
 
       await entity
         .connect(user1)
-        .updateMetadata(entityAddress, "Updated", "ipfs://QmUpdated");
+        .updateMetadata(entityAddress, "Updated", "ipfs://QmUpdated", "");
 
       expect(await entity.entityMetadataUri(entityAddress)).to.equal(
         "ipfs://QmUpdated"
@@ -195,10 +262,10 @@ describe("Entity", function () {
       await expect(
         entity
           .connect(user1)
-          .updateMetadata(entityAddress, "Updated Name", "ipfs://QmUpdated")
+          .updateMetadata(entityAddress, "Updated Name", "ipfs://QmUpdated", "")
       )
         .to.emit(entity, "EntityMetadataUpdated")
-        .withArgs(entityAddress, "Updated Name", "ipfs://QmUpdated");
+        .withArgs(entityAddress, "Updated Name", "ipfs://QmUpdated", "");
     });
 
     it("Should revert when non-owner tries to update metadata", async function () {
@@ -214,7 +281,7 @@ describe("Entity", function () {
       await expect(
         entity
           .connect(user2)
-          .updateMetadata(entityAddress, "Hacked", "ipfs://QmHacked")
+          .updateMetadata(entityAddress, "Hacked", "ipfs://QmHacked", "")
       ).to.be.revertedWith("Not entity owner");
     });
   });
@@ -304,7 +371,7 @@ describe("Entity", function () {
 
       await entity
         .connect(user2)
-        .updateMetadata(entityAddress, "New Owner", "ipfs://QmNewOwner");
+        .updateMetadata(entityAddress, "New Owner", "ipfs://QmNewOwner", "");
 
       expect(await entity.entityMetadataUri(entityAddress)).to.equal(
         "ipfs://QmNewOwner"
@@ -329,7 +396,7 @@ describe("Entity", function () {
       await expect(
         entity
           .connect(user1)
-          .updateMetadata(entityAddress, "Should Fail", "ipfs://QmShouldFail")
+          .updateMetadata(entityAddress, "Should Fail", "ipfs://QmShouldFail", "")
       ).to.be.revertedWith("Not entity owner");
     });
   });
@@ -339,15 +406,18 @@ describe("Entity", function () {
       const { entity, forwarder, user1 } = await deployEntity();
       const entityAddr = await entity.getAddress();
       const forwarderAddr = await forwarder.getAddress();
+      const nonce = randomNonce();
 
-      // Build the calldata for register("Meta Entity", "ipfs://QmMeta")
+      // Build the calldata for register(nonce, "Meta Entity", "ipfs://QmMeta")
       const calldata = entity.interface.encodeFunctionData("register", [
+        nonce,
         "Meta Entity",
         "ipfs://QmMeta",
+        "",
       ]);
 
-      // Get the nonce for user1
-      const nonce = await forwarder.nonces(user1.address);
+      // Get the forwarder nonce for user1
+      const forwarderNonce = await forwarder.nonces(user1.address);
 
       // Build EIP-712 ForwardRequest
       const deadline = Math.floor(Date.now() / 1000) + 3600; // 1 hour
@@ -386,7 +456,7 @@ describe("Entity", function () {
         to: entityAddr,
         value: 0n,
         gas: 500000n,
-        nonce: nonce,
+        nonce: forwarderNonce,
         deadline: deadline,
         data: calldata,
       };
@@ -420,9 +490,10 @@ describe("Entity", function () {
         entityAddress,
         "Meta Updated",
         "ipfs://QmMetaUpdated",
+        "",
       ]);
 
-      const nonce = await forwarder.nonces(user1.address);
+      const forwarderNonce = await forwarder.nonces(user1.address);
       const deadline = Math.floor(Date.now() / 1000) + 3600;
 
       const domain = {
@@ -449,7 +520,7 @@ describe("Entity", function () {
         to: entityAddr,
         value: 0n,
         gas: 200000n,
-        nonce: nonce,
+        nonce: forwarderNonce,
         deadline: deadline,
         data: calldata,
       };
