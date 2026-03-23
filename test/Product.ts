@@ -288,37 +288,100 @@ describe("Product", function () {
     });
   });
 
-  describe("Soulbound enforcement", function () {
-    it("Should revert on transfer", async function () {
+  describe("Product transfer", function () {
+    it("Should transfer product to another registered entity", async function () {
       const { entity, product, user1, user2 } = await deployContracts();
-      const entityAddress = await registerEntity(
-        entity,
-        user1,
-        "Mill",
-        "ipfs://mill"
-      );
+      const entityA = await registerEntity(entity, user1, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, user2, "Bakery", "ipfs://bakery");
 
       const productUuid = "550e8400-e29b-41d4-a716-446655440000";
+      const productBytes16 = uuidToBytes16(productUuid);
       const tokenId = uuidToTokenId(productUuid);
 
-      await product
-        .connect(user1)
-        .registerProduct(
-          entityAddress,
-          uuidToBytes16(productUuid),
-          "Flour",
-          "ipfs://QmFlour"
-        );
+      await product.connect(user1).registerProduct(entityA, productBytes16, "Flour", "ipfs://QmFlour");
 
-      // EntityAccount doesn't implement transferFrom on behalf, so we test
-      // that the Product contract itself prevents transfers via _update
-      // The token is owned by entityAddress (a contract), not user1
-      // Any attempt to transfer should revert with SoulboundTransferDisabled
+      await product.connect(user1).transferProduct(entityA, entityB, productBytes16);
+
+      expect(await product.ownerOf(tokenId)).to.equal(entityB);
+      expect(await product.productEntity(tokenId)).to.equal(entityB);
+    });
+
+    it("Should revert if target is not a registered entity", async function () {
+      const { entity, product, user1, user2 } = await deployContracts();
+      const entityA = await registerEntity(entity, user1, "Mill", "ipfs://mill");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440000";
+      const productBytes16 = uuidToBytes16(productUuid);
+
+      await product.connect(user1).registerProduct(entityA, productBytes16, "Flour", "ipfs://QmFlour");
+
       await expect(
-        product
-          .connect(user1)
-          .transferFrom(entityAddress, user2.address, tokenId)
-      ).to.be.revertedWithCustomError(product, "SoulboundTransferDisabled");
+        product.connect(user1).transferProduct(entityA, user2.address, productBytes16)
+      ).to.be.revertedWithCustomError(product, "TransferToNonEntity");
+    });
+
+    it("Should revert if caller is not entity owner", async function () {
+      const { entity, product, user1, user2 } = await deployContracts();
+      const entityA = await registerEntity(entity, user1, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, user2, "Bakery", "ipfs://bakery");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440000";
+      const productBytes16 = uuidToBytes16(productUuid);
+
+      await product.connect(user1).registerProduct(entityA, productBytes16, "Flour", "ipfs://QmFlour");
+
+      await expect(
+        product.connect(user2).transferProduct(entityA, entityB, productBytes16)
+      ).to.be.revertedWithCustomError(product, "NotEntityOwner");
+    });
+
+    it("Should emit ProductTransferred event", async function () {
+      const { entity, product, user1, user2 } = await deployContracts();
+      const entityA = await registerEntity(entity, user1, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, user2, "Bakery", "ipfs://bakery");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440000";
+      const productBytes16 = uuidToBytes16(productUuid);
+
+      await product.connect(user1).registerProduct(entityA, productBytes16, "Flour", "ipfs://QmFlour");
+
+      await expect(
+        product.connect(user1).transferProduct(entityA, entityB, productBytes16)
+      )
+        .to.emit(product, "ProductTransferred")
+        .withArgs(entityA, entityB, productBytes16);
+    });
+
+    it("Old entity cannot updateProductMetadata after transfer", async function () {
+      const { entity, product, user1, user2 } = await deployContracts();
+      const entityA = await registerEntity(entity, user1, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, user2, "Bakery", "ipfs://bakery");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440000";
+      const productBytes16 = uuidToBytes16(productUuid);
+
+      await product.connect(user1).registerProduct(entityA, productBytes16, "Flour", "ipfs://QmFlour");
+      await product.connect(user1).transferProduct(entityA, entityB, productBytes16);
+
+      await expect(
+        product.connect(user1).updateProductMetadata(entityA, productBytes16, "Hacked", "ipfs://hacked")
+      ).to.be.revertedWith("Product not owned by entity");
+    });
+
+    it("New entity owner can updateProductMetadata after transfer", async function () {
+      const { entity, product, user1, user2 } = await deployContracts();
+      const entityA = await registerEntity(entity, user1, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, user2, "Bakery", "ipfs://bakery");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440000";
+      const productBytes16 = uuidToBytes16(productUuid);
+      const tokenId = uuidToTokenId(productUuid);
+
+      await product.connect(user1).registerProduct(entityA, productBytes16, "Flour", "ipfs://QmFlour");
+      await product.connect(user1).transferProduct(entityA, entityB, productBytes16);
+
+      await product.connect(user2).updateProductMetadata(entityB, productBytes16, "Premium Flour", "ipfs://QmFlourV2");
+      expect(await product.tokenURI(tokenId)).to.equal("ipfs://QmFlourV2");
     });
   });
 

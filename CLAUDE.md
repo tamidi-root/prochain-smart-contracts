@@ -4,12 +4,13 @@ These contracts replace the `registry-backend` entirely. All supply chain integr
 
 ## Contract Architecture
 
-Three contracts, two behind UUPS upgradeable proxies:
+Four contracts, three behind UUPS upgradeable proxies:
 
 | Contract | Type | Upgradeable | Role |
 |---|---|---|---|
 | `Entity.sol` | ERC721 | Yes (UUPS) | Entity registry, deploys EntityAccounts |
 | `EntityAccount.sol` | EIP-1167 clone | No (minimal proxy) | Token vault per entity |
+| `Product.sol` | ERC721 | Yes (UUPS) | Product registry, transferable between entities |
 | `Production.sol` | ERC1155 | Yes (UUPS) | Production, orders, fulfillment |
 
 Platform admin deploys and retains upgrade rights on Entity and Production via `OwnableUpgradeable`.

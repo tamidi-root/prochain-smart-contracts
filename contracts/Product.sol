@@ -7,10 +7,11 @@ import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/metatx/ERC2771ContextUpgradeable.sol";
 import "./IEntity.sol";
 import "./IProduct.sol";
+import "./IPaymentProcessor.sol";
 
 /// @title Product
-/// @notice Soulbound ERC721 registry of on-chain products.
-///         Each product is a non-transferable NFT minted to an EntityAccount.
+/// @notice ERC721 registry of on-chain products.
+///         Each product is an NFT minted to an EntityAccount, transferable between entities.
 ///         tokenId = uint256(uint128(productUuid)) where productUuid is bytes16.
 contract Product is
     ERC721Upgradeable,
@@ -23,13 +24,14 @@ contract Product is
 
     error NotEntityOwner();
     error ProductAlreadyRegistered();
-    error SoulboundTransferDisabled();
+    error TransferToNonEntity();
 
     // ─── State variables (append-only for upgrade safety) ───────────────
 
     IEntity public entityContract;
     mapping(uint256 => string) private _metadataUris;
     mapping(uint256 => address) private _productEntity;
+    IPaymentProcessor public paymentProcessor;
     // ---- future state variables go below this line ----
 
     // ─── Events ─────────────────────────────────────────────────────────
@@ -46,6 +48,12 @@ contract Product is
         bytes16 indexed productUuid,
         string name,
         string metadataUri
+    );
+
+    event ProductTransferred(
+        address indexed fromEntity,
+        address indexed toEntity,
+        bytes16 indexed productUuid
     );
 
     // ─── Modifiers ──────────────────────────────────────────────────────
@@ -74,7 +82,7 @@ contract Product is
 
     // ─── Product Registration ───────────────────────────────────────────
 
-    /// @notice Register a product on-chain. Mints a soulbound NFT to the
+    /// @notice Register a product on-chain. Mints an NFT to the
     ///         entity's EntityAccount contract.
     /// @param entity The EntityAccount address that owns this product.
     /// @param productUuid The product's UUID as bytes16.
@@ -86,13 +94,19 @@ contract Product is
         string calldata name,
         string calldata metadataUri
     ) external onlyEntityOwner(entity) {
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.RegisterProduct
+            );
+        }
+
         uint256 tokenId = uint256(uint128(productUuid));
         if (_ownerOf(tokenId) != address(0)) revert ProductAlreadyRegistered();
 
         // Use _mint (not _safeMint) — EntityAccount is a known contract
         _mint(entity, tokenId);
         _metadataUris[tokenId] = metadataUri;
-        _productEntity[tokenId] = entity;
 
         emit ProductRegistered(entity, productUuid, name, metadataUri);
     }
@@ -111,9 +125,32 @@ contract Product is
         uint256 tokenId = uint256(uint128(productUuid));
         require(_ownerOf(tokenId) == entity, "Product not owned by entity");
 
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.UpdateProductMeta
+            );
+        }
+
         _metadataUris[tokenId] = metadataUri;
 
         emit ProductMetadataUpdated(entity, productUuid, name, metadataUri);
+    }
+
+    // ─── Transfer ──────────────────────────────────────────────────────
+
+    /// @notice Transfer a product NFT from one entity to another.
+    /// @param fromEntity The current EntityAccount owner.
+    /// @param toEntity The target EntityAccount (must be registered).
+    /// @param productUuid The product's UUID as bytes16.
+    function transferProduct(
+        address fromEntity,
+        address toEntity,
+        bytes16 productUuid
+    ) external onlyEntityOwner(fromEntity) {
+        uint256 tokenId = uint256(uint128(productUuid));
+        _transfer(fromEntity, toEntity, tokenId);
+        emit ProductTransferred(fromEntity, toEntity, productUuid);
     }
 
     // ─── View functions ─────────────────────────────────────────────────
@@ -129,27 +166,31 @@ contract Product is
     function productEntity(
         uint256 tokenId
     ) external view override returns (address) {
-        return _productEntity[tokenId];
+        return _ownerOf(tokenId);
     }
 
     /// @notice ERC721 tokenURI override — returns the product's metadata URI.
     function tokenURI(
         uint256 tokenId
-    ) public view override returns (string memory) {
+    ) public view override(ERC721Upgradeable, IProduct) returns (string memory) {
         _requireOwned(tokenId);
         return _metadataUris[tokenId];
     }
 
-    // ─── Soulbound enforcement ──────────────────────────────────────────
+    // ─── Transfer validation ─────────────────────────────────────────────
 
-    /// @dev Override _update to prevent transfers. Only minting (from == address(0)) is allowed.
+    /// @dev Override _update to validate that the recipient is a registered entity.
+    ///      Skips check for minting (from == address(0)) and burning (to == address(0)).
     function _update(
         address to,
         uint256 tokenId,
         address auth
     ) internal override returns (address) {
         address from = _ownerOf(tokenId);
-        if (from != address(0)) revert SoulboundTransferDisabled();
+        if (from != address(0) && to != address(0)) {
+            if (!entityContract.isRegisteredEntity(to))
+                revert TransferToNonEntity();
+        }
         return super._update(to, tokenId, auth);
     }
 
@@ -180,6 +221,13 @@ contract Product is
         returns (uint256)
     {
         return ERC2771ContextUpgradeable._contextSuffixLength();
+    }
+
+    // ─── Admin ──────────────────────────────────────────────────────────
+
+    /// @notice Set the payment processor contract address.
+    function setPaymentProcessor(address _pp) external onlyOwner {
+        paymentProcessor = IPaymentProcessor(_pp);
     }
 
     // ─── UUPS ───────────────────────────────────────────────────────────

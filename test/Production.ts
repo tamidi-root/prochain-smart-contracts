@@ -15,6 +15,10 @@ function uuidToTokenId(uuid: string): bigint {
   return BigInt(uuidToBytes16(uuid));
 }
 
+function encodeTokenId(productUuid: string, productionUuid: string): bigint {
+  return (uuidToTokenId(productUuid) << 128n) | uuidToTokenId(productionUuid);
+}
+
 // ─── Deployment helpers ──────────────────────────────────────────────
 
 async function deployContracts() {
@@ -173,7 +177,7 @@ describe("Production", function () {
       );
 
       const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
-      const tokenId = uuidToTokenId(productionUuid);
+      const tokenId = encodeTokenId(productUuid, productionUuid);
 
       await production.connect(supplierOwner).produce({
         entity: supplier,
@@ -184,6 +188,7 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://QmTracking",
+        expirationDate: 0,
       });
 
       expect(await production.balanceOf(supplier, tokenId)).to.equal(200n);
@@ -210,7 +215,7 @@ describe("Production", function () {
       );
 
       const productionUuid = "660e8400-e29b-41d4-a716-446655440001";
-      const tokenId = uuidToTokenId(productionUuid);
+      const tokenId = encodeTokenId(productUuid, productionUuid);
 
       await expect(
         production.connect(supplierOwner).produce({
@@ -222,6 +227,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
         })
       )
         .to.emit(production, "ProductionExecuted")
@@ -233,7 +239,8 @@ describe("Production", function () {
           200,
           [],
           [],
-          "ipfs://QmTracking"
+          "ipfs://QmTracking",
+          0
         );
     });
 
@@ -290,6 +297,7 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://wheat-batch",
+        expirationDate: 0,
       });
 
       await production.connect(supplierOwner).produce({
@@ -301,11 +309,12 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://water-batch",
+        expirationDate: 0,
       });
 
-      const wheatToken = uuidToTokenId(wheatBatchUuid);
-      const waterToken = uuidToTokenId(waterBatchUuid);
-      const flourToken = uuidToTokenId(flourBatchUuid);
+      const wheatToken = encodeTokenId(wheatProductUuid, wheatBatchUuid);
+      const waterToken = encodeTokenId(waterProductUuid, waterBatchUuid);
+      const flourToken = encodeTokenId(flourProductUuid, flourBatchUuid);
       const ingredientWheat = uuidToBytes16(
         "880e8400-e29b-41d4-a716-446655440001"
       );
@@ -323,6 +332,7 @@ describe("Production", function () {
         inputAmounts: [100, 50],
         inputIngredientUuids: [ingredientWheat, ingredientWater],
         metadataUri: "ipfs://flour-batch",
+        expirationDate: 0,
       });
 
       expect(await production.balanceOf(supplier, wheatToken)).to.equal(0n);
@@ -352,6 +362,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
         })
       ).to.be.revertedWithCustomError(production, "ProductNotRegistered");
     });
@@ -396,6 +407,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
         })
       ).to.be.revertedWithCustomError(production, "ProductNotOwnedByEntity");
     });
@@ -432,6 +444,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
         })
       ).to.be.revertedWithCustomError(production, "NotEntityOwner");
     });
@@ -468,6 +481,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
         })
       ).to.be.revertedWithCustomError(production, "InputLengthMismatch");
     });
@@ -504,6 +518,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
         })
       ).to.be.revertedWithCustomError(production, "QuantityMustBePositive");
     });
@@ -529,21 +544,12 @@ describe("Production", function () {
       const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
       const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
       const sugarUuid = "550e8400-e29b-41d4-a716-446655440002";
-
-      const orderId = await production
-        .connect(consumerOwner)
-        .createOrder.staticCall({
-          consumer,
-          supplier,
-          orderUuid: uuidToBytes16(orderUuid),
-          productUuids: [uuidToBytes16(flourUuid), uuidToBytes16(sugarUuid)],
-          quantities: [200n, 50n],
-        });
+      const orderId = uuidToBytes16(orderUuid);
 
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: uuidToBytes16(orderUuid),
+        orderUuid: orderId,
         productUuids: [uuidToBytes16(flourUuid), uuidToBytes16(sugarUuid)],
         quantities: [200n, 50n],
       });
@@ -551,7 +557,6 @@ describe("Production", function () {
       const order = await production.getOrder(orderId);
       expect(order.consumer).to.equal(consumer);
       expect(order.supplier).to.equal(supplier);
-      expect(order.orderUuid).to.equal(uuidToBytes16(orderUuid));
       expect(order.itemCount).to.equal(2n);
       expect(order.status).to.equal(0n); // Open
 
@@ -582,22 +587,22 @@ describe("Production", function () {
 
       const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
       const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
+      const orderId = uuidToBytes16(orderUuid);
 
       await expect(
         production.connect(consumerOwner).createOrder({
           consumer,
           supplier,
-          orderUuid: uuidToBytes16(orderUuid),
+          orderUuid: orderId,
           productUuids: [uuidToBytes16(flourUuid)],
           quantities: [100n],
         })
       )
         .to.emit(production, "OrderCreated")
         .withArgs(
-          0n,
+          orderId,
           consumer,
           supplier,
-          uuidToBytes16(orderUuid),
           [uuidToBytes16(flourUuid)],
           [100n]
         );
@@ -712,6 +717,7 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://flour",
+        expirationDate: 0,
       });
 
       await production.connect(supplierOwner).produce({
@@ -723,26 +729,15 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://sugar",
+        expirationDate: 0,
       });
 
       // Create order
-      const orderId = await production
-        .connect(consumerOwner)
-        .createOrder.staticCall({
-          consumer,
-          supplier,
-          orderUuid: uuidToBytes16(orderUuid),
-          productUuids: [
-            uuidToBytes16(flourProductUuid),
-            uuidToBytes16(sugarProductUuid),
-          ],
-          quantities: [200n, 50n],
-        });
-
+      const orderId = uuidToBytes16(orderUuid);
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: uuidToBytes16(orderUuid),
+        orderUuid: orderId,
         productUuids: [
           uuidToBytes16(flourProductUuid),
           uuidToBytes16(sugarProductUuid),
@@ -750,8 +745,8 @@ describe("Production", function () {
         quantities: [200n, 50n],
       });
 
-      const flourToken = uuidToTokenId(flourBatchUuid);
-      const sugarToken = uuidToTokenId(sugarBatchUuid);
+      const flourToken = encodeTokenId(flourProductUuid, flourBatchUuid);
+      const sugarToken = encodeTokenId(sugarProductUuid, sugarBatchUuid);
 
       return {
         ...contracts,
@@ -1226,18 +1221,19 @@ describe("Production", function () {
 
       const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
       const flourUuid = "550e8400-e29b-41d4-a716-446655440001";
+      const orderId = uuidToBytes16(orderUuid);
 
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: uuidToBytes16(orderUuid),
+        orderUuid: orderId,
         productUuids: [uuidToBytes16(flourUuid)],
         quantities: [100n],
       });
 
-      await production.connect(consumerOwner).cancelOrder(consumer, 0n);
+      await production.connect(consumerOwner).cancelOrder(consumer, orderId);
 
-      const order = await production.getOrder(0n);
+      const order = await production.getOrder(orderId);
       expect(order.status).to.equal(3n); // Cancelled
     });
 
@@ -1277,25 +1273,27 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://flour",
+        expirationDate: 0,
       });
 
       const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const orderId = uuidToBytes16(orderUuid);
       await production.connect(consumerOwner).createOrder({
         consumer,
         supplier,
-        orderUuid: uuidToBytes16(orderUuid),
+        orderUuid: orderId,
         productUuids: [uuidToBytes16(flourProductUuid)],
         quantities: [100n],
       });
 
-      const flourToken = uuidToTokenId(flourBatchUuid);
+      const flourToken = encodeTokenId(flourProductUuid, flourBatchUuid);
       await production
         .connect(supplierOwner)
-        .proposeFulfillment(supplier, 0n, [flourToken], [100n], [1n]);
+        .proposeFulfillment(supplier, orderId, [flourToken], [100n], [1n]);
 
       // Cancel order — should auto-reject fulfillment
       await expect(
-        production.connect(consumerOwner).cancelOrder(consumer, 0n)
+        production.connect(consumerOwner).cancelOrder(consumer, orderId)
       )
         .to.emit(production, "FulfillmentRejected")
         .withArgs(1n);
@@ -1303,7 +1301,7 @@ describe("Production", function () {
       // Tokens should be back with supplier
       expect(await production.balanceOf(supplier, flourToken)).to.equal(100n);
 
-      const order = await production.getOrder(0n);
+      const order = await production.getOrder(orderId);
       expect(order.status).to.equal(3n); // Cancelled
     });
   });
@@ -1377,17 +1375,19 @@ describe("Production", function () {
         inputAmounts: [],
         inputIngredientUuids: [],
         metadataUri: "ipfs://QmFlourTracking",
+        expirationDate: 0,
       });
 
-      const flourToken = uuidToTokenId(flourBatchUuid);
+      const flourToken = encodeTokenId(flourProductUuid, flourBatchUuid);
       expect(await production.balanceOf(flourMill, flourToken)).to.equal(200n);
 
       // 4. Consumer creates order
       const orderUuid = "990e8400-e29b-41d4-a716-446655440001";
+      const orderId = uuidToBytes16(orderUuid);
       await production.connect(consumerOwner).createOrder({
         consumer: bakery,
         supplier: flourMill,
-        orderUuid: uuidToBytes16(orderUuid),
+        orderUuid: orderId,
         productUuids: [uuidToBytes16(flourProductUuid)],
         quantities: [200n],
       });
@@ -1395,7 +1395,7 @@ describe("Production", function () {
       // 5. Supplier proposes fulfillment
       await production
         .connect(supplierOwner)
-        .proposeFulfillment(flourMill, 0n, [flourToken], [200n], [1n]);
+        .proposeFulfillment(flourMill, orderId, [flourToken], [200n], [1n]);
 
       // Tokens in escrow
       const productionAddr = await production.getAddress();
@@ -1426,14 +1426,15 @@ describe("Production", function () {
         inputAmounts: [200n],
         inputIngredientUuids: [ingredientFlour],
         metadataUri: "ipfs://QmBreadTracking",
+        expirationDate: 0,
       });
 
-      const breadToken = uuidToTokenId(breadBatchUuid);
+      const breadToken = encodeTokenId(breadProductUuid, breadBatchUuid);
       expect(await production.balanceOf(bakery, flourToken)).to.equal(0n);
       expect(await production.balanceOf(bakery, breadToken)).to.equal(50n);
 
       // Order should be fulfilled
-      const order = await production.getOrder(0n);
+      const order = await production.getOrder(orderId);
       expect(order.status).to.equal(2n); // Fulfilled
     });
   });
@@ -1479,6 +1480,7 @@ describe("Production", function () {
           inputAmounts: [],
           inputIngredientUuids: [],
           metadataUri: "ipfs://QmMeta",
+          expirationDate: 0,
         },
       ]);
 
@@ -1532,8 +1534,73 @@ describe("Production", function () {
         signature,
       });
 
-      const tokenId = uuidToTokenId(productionUuid);
+      const tokenId = encodeTokenId(productUuid, productionUuid);
       expect(await production.balanceOf(supplier, tokenId)).to.equal(100n);
+    });
+  });
+
+  describe("Product transfer + production", function () {
+    it("New entity can produce() after product transfer", async function () {
+      const { entity, product, production, supplierOwner, consumerOwner } =
+        await deployContracts();
+      const entityA = await registerEntity(entity, supplierOwner, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, consumerOwner, "Bakery", "ipfs://bakery");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(product, supplierOwner, entityA, productUuid, "Flour", "ipfs://flour");
+
+      // Transfer product from A to B
+      await product.connect(supplierOwner).transferProduct(
+        entityA, entityB, uuidToBytes16(productUuid)
+      );
+
+      // B can now produce
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440099";
+      await production.connect(consumerOwner).produce({
+        entity: entityB,
+        productionUuid: uuidToBytes16(productionUuid),
+        productUuid: uuidToBytes16(productUuid),
+        quantity: 50,
+        inputTokenIds: [],
+        inputAmounts: [],
+        inputIngredientUuids: [],
+        metadataUri: "ipfs://QmTracking",
+        expirationDate: 0,
+      });
+
+      const batchTokenId = encodeTokenId(productUuid, productionUuid);
+      expect(await production.balanceOf(entityB, batchTokenId)).to.equal(50n);
+    });
+
+    it("Old entity cannot produce() after product transfer", async function () {
+      const { entity, product, production, supplierOwner, consumerOwner } =
+        await deployContracts();
+      const entityA = await registerEntity(entity, supplierOwner, "Mill", "ipfs://mill");
+      const entityB = await registerEntity(entity, consumerOwner, "Bakery", "ipfs://bakery");
+
+      const productUuid = "550e8400-e29b-41d4-a716-446655440001";
+      await registerProduct(product, supplierOwner, entityA, productUuid, "Flour", "ipfs://flour");
+
+      // Transfer product from A to B
+      await product.connect(supplierOwner).transferProduct(
+        entityA, entityB, uuidToBytes16(productUuid)
+      );
+
+      // A can no longer produce
+      const productionUuid = "660e8400-e29b-41d4-a716-446655440098";
+      await expect(
+        production.connect(supplierOwner).produce({
+          entity: entityA,
+          productionUuid: uuidToBytes16(productionUuid),
+          productUuid: uuidToBytes16(productUuid),
+          quantity: 50,
+          inputTokenIds: [],
+          inputAmounts: [],
+          inputIngredientUuids: [],
+          metadataUri: "ipfs://QmTracking",
+          expirationDate: 0,
+        })
+      ).to.be.revertedWithCustomError(production, "ProductNotOwnedByEntity");
     });
   });
 });

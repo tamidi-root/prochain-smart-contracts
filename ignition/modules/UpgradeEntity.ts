@@ -6,7 +6,7 @@ const UpgradeEntityModule = buildModule("UpgradeEntityModule", (m) => {
 
   const proxy = m.contractAt("Entity", proxyAddress, { id: "EntityProxy" });
   const newImpl = m.contract("Entity", [forwarderAddress], {
-    id: "EntityV2",
+    id: "EntityV3",
   });
   m.call(proxy, "upgradeToAndCall", [newImpl, "0x"]);
 

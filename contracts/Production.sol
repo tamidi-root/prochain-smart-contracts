@@ -8,12 +8,17 @@ import "@openzeppelin/contracts-upgradeable/metatx/ERC2771ContextUpgradeable.sol
 import "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
 import "./IEntity.sol";
 import "./IProduct.sol";
+import "./IPaymentProcessor.sol";
 
 /// @title Production
 /// @notice ERC1155-based production batch management with on-chain orders and
 ///         two-way fulfillment escrow. Each production batch is a semi-fungible
 ///         token type. Tokens are held by EntityAccount contracts and managed
 ///         internally — no external approvals needed.
+///
+///         Token ID scheme: upper 128 bits = product UUID, lower 128 bits = production UUID.
+///         This allows Production.uri() to delegate to Product.tokenURI() using the
+///         product portion of the composite ID.
 contract Production is
     ERC1155Upgradeable,
     OwnableUpgradeable,
@@ -43,6 +48,7 @@ contract Production is
     error FulfillmentNotProposed();
     error NotFulfillmentSupplier();
     error EscrowTimeoutNotReached();
+    error BatchExpired(uint256 tokenId);
 
     // ─── Enums ──────────────────────────────────────────────────────────
 
@@ -72,6 +78,13 @@ contract Production is
         uint256[] inputAmounts;
         bytes16[] inputIngredientUuids;
         string metadataUri;
+        uint64 expirationDate;
+    }
+
+    struct BatchInfo {
+        address producer;
+        uint64 producedAt;
+        uint64 expirationDate;
     }
 
     struct CreateOrderParams {
@@ -85,7 +98,6 @@ contract Production is
     struct Order {
         address consumer;
         address supplier;
-        bytes16 orderUuid;
         uint256 itemCount;
         uint256 activeFulfillmentId; // 0 = none (fulfillment IDs start at 1)
         OrderStatus status;
@@ -97,7 +109,7 @@ contract Production is
     }
 
     struct Fulfillment {
-        uint256 orderId;
+        bytes16 orderUuid;
         uint256[] batchTokenIds;
         uint256[] batchAmounts;
         uint256[] itemBatchCounts;
@@ -111,12 +123,13 @@ contract Production is
 
     IEntity public entityContract;
     uint256 public escrowTimeout;
-    uint256 public nextOrderId;
     uint256 public nextFulfillmentId;
-    mapping(uint256 => Order) private _orders;
-    mapping(uint256 => mapping(uint256 => OrderItem)) private _orderItems;
     mapping(uint256 => Fulfillment) private _fulfillments;
     IProduct public productContract;
+    mapping(bytes16 => BatchInfo) public batchInfo;
+    mapping(bytes16 => Order) private _orders;
+    mapping(bytes16 => mapping(uint256 => OrderItem)) private _orderItems;
+    IPaymentProcessor public paymentProcessor;
     // ---- future state variables go below this line ----
 
     // ─── Events ─────────────────────────────────────────────────────────
@@ -129,7 +142,8 @@ contract Production is
         uint256 quantity,
         uint256[] inputTokenIds,
         uint256[] inputAmounts,
-        string metadataUri
+        string metadataUri,
+        uint64 expirationDate
     );
 
     event ProductionIngredients(
@@ -138,19 +152,18 @@ contract Production is
     );
 
     event OrderCreated(
-        uint256 indexed orderId,
+        bytes16 indexed orderUuid,
         address indexed consumer,
         address indexed supplier,
-        bytes16 orderUuid,
         bytes16[] productUuids,
         uint256[] quantities
     );
 
-    event OrderCancelled(uint256 indexed orderId);
+    event OrderCancelled(bytes16 indexed orderUuid);
 
     event FulfillmentProposed(
         uint256 indexed fulfillmentId,
-        uint256 indexed orderId,
+        bytes16 indexed orderUuid,
         address supplier,
         address consumer
     );
@@ -198,6 +211,25 @@ contract Production is
         nextFulfillmentId = 1; // start at 1 so 0 means "no active fulfillment"
     }
 
+    // ─── Token ID helpers ─────────────────────────────────────────────
+
+    /// @notice Encode product UUID and production UUID into a composite token ID.
+    ///         Upper 128 bits = product UUID, lower 128 bits = production UUID.
+    function encodeTokenId(
+        bytes16 productUuid,
+        bytes16 productionUuid
+    ) public pure returns (uint256) {
+        return (uint256(uint128(productUuid)) << 128) | uint256(uint128(productionUuid));
+    }
+
+    /// @notice Decode a composite token ID back to product and production UUIDs.
+    function decodeTokenId(
+        uint256 tokenId
+    ) public pure returns (bytes16 productUuid, bytes16 productionUuid) {
+        productUuid = bytes16(uint128(tokenId >> 128));
+        productionUuid = bytes16(uint128(tokenId));
+    }
+
     // ─── Production ─────────────────────────────────────────────────────
 
     /// @notice Produce a batch: burn input tokens (ingredients) and mint
@@ -211,6 +243,13 @@ contract Production is
         ) revert InputLengthMismatch();
         if (p.quantity == 0) revert QuantityMustBePositive();
 
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.CreateProduction
+            );
+        }
+
         // Validate product is registered on-chain and belongs to this entity
         if (!productContract.isRegisteredProduct(p.productUuid))
             revert ProductNotRegistered();
@@ -222,8 +261,15 @@ contract Production is
             _burnBatch(p.entity, p.inputTokenIds, p.inputAmounts);
         }
 
-        uint256 batchTokenId = uint256(uint128(p.productionUuid));
+        uint256 batchTokenId = encodeTokenId(p.productUuid, p.productionUuid);
         _mint(p.entity, batchTokenId, p.quantity, "");
+
+        // Store batch info keyed by productionUuid
+        batchInfo[p.productionUuid] = BatchInfo({
+            producer: p.entity,
+            producedAt: uint64(block.timestamp),
+            expirationDate: p.expirationDate
+        });
 
         emit ProductionExecuted(
             batchTokenId,
@@ -233,7 +279,8 @@ contract Production is
             p.quantity,
             p.inputTokenIds,
             p.inputAmounts,
-            p.metadataUri
+            p.metadataUri,
+            p.expirationDate
         );
 
         if (p.inputIngredientUuids.length > 0) {
@@ -244,39 +291,54 @@ contract Production is
         }
     }
 
+    // ─── Metadata URI ─────────────────────────────────────────────────
+
+    /// @notice Returns the product metadata URI for a production batch token.
+    ///         Delegates to Product.tokenURI() using the upper 128 bits of the
+    ///         composite token ID (the product UUID).
+    function uri(uint256 tokenId) public view override returns (string memory) {
+        uint256 productTokenId = tokenId >> 128;
+        return productContract.tokenURI(productTokenId);
+    }
+
     // ─── Orders ─────────────────────────────────────────────────────────
 
     /// @notice Create a multi-item order (buy intent) from consumer to supplier.
     function createOrder(
         CreateOrderParams calldata p
-    ) external onlyEntityOwner(p.consumer) returns (uint256 orderId) {
+    ) external onlyEntityOwner(p.consumer) {
         if (p.productUuids.length != p.quantities.length)
             revert ItemLengthMismatch();
         if (p.productUuids.length == 0) revert EmptyOrder();
         if (!entityContract.isRegisteredEntity(p.supplier))
             revert SupplierNotRegistered();
 
-        orderId = nextOrderId++;
-        Order storage order = _orders[orderId];
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.CreateOrder
+            );
+        }
+
+        bytes16 orderUuid = p.orderUuid;
+        Order storage order = _orders[orderUuid];
         order.consumer = p.consumer;
         order.supplier = p.supplier;
-        order.orderUuid = p.orderUuid;
         order.itemCount = p.productUuids.length;
         order.status = OrderStatus.Open;
 
         for (uint256 i = 0; i < p.productUuids.length; i++) {
             if (p.quantities[i] == 0) revert ItemQuantityMustBePositive();
-            _orderItems[orderId][i] = OrderItem({
+            _orderItems[orderUuid][i] = OrderItem({
                 productUuid: p.productUuids[i],
                 quantity: p.quantities[i]
             });
         }
 
         emit OrderCreated(
-            orderId,
+            orderUuid,
             p.consumer,
             p.supplier,
-            p.orderUuid,
             p.productUuids,
             p.quantities
         );
@@ -285,9 +347,9 @@ contract Production is
     /// @notice Cancel an order. Auto-rejects any pending fulfillment proposal.
     function cancelOrder(
         address consumer,
-        uint256 orderId
+        bytes16 orderUuid
     ) external onlyEntityOwner(consumer) {
-        Order storage order = _orders[orderId];
+        Order storage order = _orders[orderUuid];
         if (order.consumer != consumer) revert NotOrderConsumer();
         if (
             order.status != OrderStatus.Open &&
@@ -304,7 +366,7 @@ contract Production is
 
         order.status = OrderStatus.Cancelled;
         order.activeFulfillmentId = 0;
-        emit OrderCancelled(orderId);
+        emit OrderCancelled(orderUuid);
     }
 
     // ─── Fulfillment ────────────────────────────────────────────────────
@@ -314,14 +376,15 @@ contract Production is
     ///         `itemBatchCounts[i]` = how many entries in batchTokenIds/batchAmounts
     ///         belong to order item i. The sum of amounts per item must match the
     ///         order item quantity.
+    ///         Rejects expired batches.
     function proposeFulfillment(
         address supplier,
-        uint256 orderId,
+        bytes16 orderUuid,
         uint256[] calldata batchTokenIds,
         uint256[] calldata batchAmounts,
         uint256[] calldata itemBatchCounts
     ) external onlyEntityOwner(supplier) returns (uint256 fulfillmentId) {
-        Order storage order = _orders[orderId];
+        Order storage order = _orders[orderUuid];
         if (order.supplier != supplier) revert NotOrderSupplier();
         if (order.status != OrderStatus.Open) revert OrderNotOpen();
         if (batchTokenIds.length != batchAmounts.length)
@@ -329,30 +392,20 @@ contract Production is
         if (itemBatchCounts.length != order.itemCount)
             revert FulfillmentItemCountMismatch();
 
-        // Validate amounts per order item and escrow tokens
-        uint256 cursor;
-        for (uint256 i = 0; i < order.itemCount; i++) {
-            uint256 total;
-            for (uint256 j = 0; j < itemBatchCounts[i]; j++) {
-                total += batchAmounts[cursor];
-                _safeTransferFrom(
-                    supplier,
-                    address(this),
-                    batchTokenIds[cursor],
-                    batchAmounts[cursor],
-                    ""
-                );
-                cursor++;
-            }
-            if (total != _orderItems[orderId][i].quantity)
-                revert FulfillmentAmountMismatch();
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.FulfillOrder
+            );
         }
-        if (cursor != batchTokenIds.length)
-            revert FulfillmentBatchLengthMismatch();
+
+        _validateAndEscrowBatches(
+            supplier, orderUuid, batchTokenIds, batchAmounts, itemBatchCounts
+        );
 
         fulfillmentId = nextFulfillmentId++;
         _fulfillments[fulfillmentId] = Fulfillment({
-            orderId: orderId,
+            orderUuid: orderUuid,
             batchTokenIds: batchTokenIds,
             batchAmounts: batchAmounts,
             itemBatchCounts: itemBatchCounts,
@@ -367,7 +420,7 @@ contract Production is
 
         emit FulfillmentProposed(
             fulfillmentId,
-            orderId,
+            orderUuid,
             supplier,
             order.consumer
         );
@@ -402,7 +455,7 @@ contract Production is
             );
         }
 
-        _orders[f.orderId].status = OrderStatus.Fulfilled;
+        _orders[f.orderUuid].status = OrderStatus.Fulfilled;
         emit FulfillmentAccepted(fulfillmentId);
     }
 
@@ -419,7 +472,7 @@ contract Production is
         f.status = FulfillmentStatus.Rejected;
         _returnFulfillmentTokens(fulfillmentId);
 
-        Order storage order = _orders[f.orderId];
+        Order storage order = _orders[f.orderUuid];
         order.status = OrderStatus.Open;
         order.activeFulfillmentId = 0;
         emit FulfillmentRejected(fulfillmentId);
@@ -438,7 +491,7 @@ contract Production is
         f.status = FulfillmentStatus.Cancelled;
         _returnFulfillmentTokens(fulfillmentId);
 
-        Order storage order = _orders[f.orderId];
+        Order storage order = _orders[f.orderUuid];
         order.status = OrderStatus.Open;
         order.activeFulfillmentId = 0;
         emit FulfillmentCancelled(fulfillmentId);
@@ -459,10 +512,141 @@ contract Production is
         f.status = FulfillmentStatus.Expired;
         _returnFulfillmentTokens(fulfillmentId);
 
-        Order storage order = _orders[f.orderId];
+        Order storage order = _orders[f.orderUuid];
         order.status = OrderStatus.Open;
         order.activeFulfillmentId = 0;
         emit FulfillmentExpired(fulfillmentId);
+    }
+
+    // ─── Provisional Import (atomic) ────────────────────────────────────
+
+    struct ProvisionalImportParams {
+        address supplier;
+        address consumer;
+        bytes16 orderUuid;
+        ProduceParams[] productions;
+    }
+
+    /// @notice Atomic provisional import: produce batches, create order,
+    ///         propose and accept fulfillment — all in one transaction.
+    ///         Caller must own both supplier and consumer entities.
+    function provisionalImport(
+        ProvisionalImportParams calldata p
+    ) external returns (uint256 fulfillmentId) {
+        address sender = _msgSender();
+        if (entityContract.ownerOfEntity(p.supplier) != sender)
+            revert NotEntityOwner();
+        if (entityContract.ownerOfEntity(p.consumer) != sender)
+            revert NotEntityOwner();
+        if (p.productions.length == 0) revert EmptyOrder();
+        if (!entityContract.isRegisteredEntity(p.supplier))
+            revert SupplierNotRegistered();
+
+        //-- collect all payments upfront
+        if (address(paymentProcessor) != address(0)) {
+            for (uint256 i = 0; i < p.productions.length; i++) {
+                paymentProcessor.collectPayment(sender, IPaymentProcessor.ActionType.CreateProduction);
+            }
+            paymentProcessor.collectPayment(sender, IPaymentProcessor.ActionType.CreateOrder);
+            paymentProcessor.collectPayment(sender, IPaymentProcessor.ActionType.FulfillOrder);
+        }
+
+        //-- 1. Produce each batch
+        uint256[] memory batchTokenIds = new uint256[](p.productions.length);
+        uint256[] memory batchAmounts = new uint256[](p.productions.length);
+        bytes16[] memory productUuids = new bytes16[](p.productions.length);
+        uint256[] memory quantities = new uint256[](p.productions.length);
+
+        for (uint256 i = 0; i < p.productions.length; i++) {
+            ProduceParams calldata prod = p.productions[i];
+            if (prod.entity != p.supplier) revert NotEntityOwner();
+            if (prod.quantity == 0) revert QuantityMustBePositive();
+            if (!productContract.isRegisteredProduct(prod.productUuid))
+                revert ProductNotRegistered();
+            uint256 productTokenId = uint256(uint128(prod.productUuid));
+            if (productContract.productEntity(productTokenId) != p.supplier)
+                revert ProductNotOwnedByEntity();
+
+            if (prod.inputTokenIds.length > 0) {
+                _burnBatch(p.supplier, prod.inputTokenIds, prod.inputAmounts);
+            }
+
+            uint256 batchTokenId = encodeTokenId(prod.productUuid, prod.productionUuid);
+            _mint(p.supplier, batchTokenId, prod.quantity, "");
+
+            batchInfo[prod.productionUuid] = BatchInfo({
+                producer: p.supplier,
+                producedAt: uint64(block.timestamp),
+                expirationDate: prod.expirationDate
+            });
+
+            batchTokenIds[i] = batchTokenId;
+            batchAmounts[i] = prod.quantity;
+            productUuids[i] = prod.productUuid;
+            quantities[i] = prod.quantity;
+
+            emit ProductionExecuted(
+                batchTokenId, p.supplier, prod.productionUuid, prod.productUuid,
+                prod.quantity, prod.inputTokenIds, prod.inputAmounts,
+                prod.metadataUri, prod.expirationDate
+            );
+
+            if (prod.inputIngredientUuids.length > 0) {
+                emit ProductionIngredients(batchTokenId, prod.inputIngredientUuids);
+            }
+        }
+
+        //-- 2. Create order
+        Order storage order = _orders[p.orderUuid];
+        order.consumer = p.consumer;
+        order.supplier = p.supplier;
+        order.itemCount = p.productions.length;
+        order.status = OrderStatus.Open;
+
+        for (uint256 i = 0; i < p.productions.length; i++) {
+            _orderItems[p.orderUuid][i] = OrderItem({
+                productUuid: productUuids[i],
+                quantity: quantities[i]
+            });
+        }
+
+        emit OrderCreated(p.orderUuid, p.consumer, p.supplier, productUuids, quantities);
+
+        //-- 3. Propose fulfillment (escrow tokens)
+        uint256[] memory itemBatchCounts = new uint256[](p.productions.length);
+        for (uint256 i = 0; i < p.productions.length; i++) {
+            itemBatchCounts[i] = 1;
+            _safeTransferFrom(p.supplier, address(this), batchTokenIds[i], batchAmounts[i], "");
+        }
+
+        fulfillmentId = nextFulfillmentId++;
+        _fulfillments[fulfillmentId] = Fulfillment({
+            orderUuid: p.orderUuid,
+            batchTokenIds: batchTokenIds,
+            batchAmounts: batchAmounts,
+            itemBatchCounts: itemBatchCounts,
+            supplier: p.supplier,
+            consumer: p.consumer,
+            proposedAt: block.timestamp,
+            status: FulfillmentStatus.Proposed
+        });
+
+        order.status = OrderStatus.Proposed;
+        order.activeFulfillmentId = fulfillmentId;
+
+        emit FulfillmentProposed(fulfillmentId, p.orderUuid, p.supplier, p.consumer);
+        emit FulfillmentBatches(fulfillmentId, batchTokenIds, batchAmounts, itemBatchCounts);
+
+        //-- 4. Accept fulfillment (transfer to consumer)
+        Fulfillment storage f = _fulfillments[fulfillmentId];
+        f.status = FulfillmentStatus.Accepted;
+
+        for (uint256 i = 0; i < f.batchTokenIds.length; i++) {
+            _safeTransferFrom(address(this), p.consumer, f.batchTokenIds[i], f.batchAmounts[i], "");
+        }
+
+        order.status = OrderStatus.Fulfilled;
+        emit FulfillmentAccepted(fulfillmentId);
     }
 
     // ─── Admin ──────────────────────────────────────────────────────────
@@ -472,41 +656,55 @@ contract Production is
         escrowTimeout = _escrowTimeout;
     }
 
+    /// @notice Set the payment processor contract address.
+    function setPaymentProcessor(address _pp) external onlyOwner {
+        paymentProcessor = IPaymentProcessor(_pp);
+    }
+
     // ─── View functions ─────────────────────────────────────────────────
 
-    /// @notice Get an order by ID.
+    /// @notice Get an order by UUID.
     function getOrder(
-        uint256 orderId
+        bytes16 orderUuid
     )
         external
         view
         returns (
             address consumer,
             address supplier,
-            bytes16 orderUuid,
             uint256 itemCount,
             uint256 activeFulfillmentId,
             OrderStatus status
         )
     {
-        Order storage o = _orders[orderId];
+        Order storage o = _orders[orderUuid];
         return (
             o.consumer,
             o.supplier,
-            o.orderUuid,
             o.itemCount,
             o.activeFulfillmentId,
             o.status
         );
     }
 
-    /// @notice Get an order item by order ID and index.
+    /// @notice Get an order item by order UUID and index.
     function getOrderItem(
-        uint256 orderId,
+        bytes16 orderUuid,
         uint256 itemIndex
     ) external view returns (bytes16 productUuid, uint256 quantity) {
-        OrderItem storage item = _orderItems[orderId][itemIndex];
+        OrderItem storage item = _orderItems[orderUuid][itemIndex];
         return (item.productUuid, item.quantity);
+    }
+
+    /// @notice Batch-read order statuses for multiple order UUIDs.
+    function getOrderStatuses(
+        bytes16[] calldata orderUuids
+    ) external view returns (OrderStatus[] memory) {
+        OrderStatus[] memory statuses = new OrderStatus[](orderUuids.length);
+        for (uint256 i = 0; i < orderUuids.length; i++) {
+            statuses[i] = _orders[orderUuids[i]].status;
+        }
+        return statuses;
     }
 
     /// @notice Get a fulfillment by ID.
@@ -516,7 +714,7 @@ contract Production is
         external
         view
         returns (
-            uint256 orderId,
+            bytes16 orderUuid,
             uint256[] memory batchTokenIds,
             uint256[] memory batchAmounts,
             uint256[] memory itemBatchCounts,
@@ -528,7 +726,7 @@ contract Production is
     {
         Fulfillment storage f = _fulfillments[fulfillmentId];
         return (
-            f.orderId,
+            f.orderUuid,
             f.batchTokenIds,
             f.batchAmounts,
             f.itemBatchCounts,
@@ -540,6 +738,42 @@ contract Production is
     }
 
     // ─── Internal helpers ───────────────────────────────────────────────
+
+    /// @dev Validates batch amounts match order items and escrows tokens.
+    ///      Reverts if any batch is expired.
+    function _validateAndEscrowBatches(
+        address supplier,
+        bytes16 orderUuid,
+        uint256[] calldata batchTokenIds,
+        uint256[] calldata batchAmounts,
+        uint256[] calldata itemBatchCounts
+    ) private {
+        uint256 itemCount = _orders[orderUuid].itemCount;
+        uint256 cursor;
+        for (uint256 i = 0; i < itemCount; i++) {
+            uint256 total;
+            for (uint256 j = 0; j < itemBatchCounts[i]; j++) {
+                bytes16 prodUuid = bytes16(uint128(batchTokenIds[cursor]));
+                BatchInfo memory info = batchInfo[prodUuid];
+                if (info.expirationDate != 0 && block.timestamp > info.expirationDate)
+                    revert BatchExpired(batchTokenIds[cursor]);
+
+                total += batchAmounts[cursor];
+                _safeTransferFrom(
+                    supplier,
+                    address(this),
+                    batchTokenIds[cursor],
+                    batchAmounts[cursor],
+                    ""
+                );
+                cursor++;
+            }
+            if (total != _orderItems[orderUuid][i].quantity)
+                revert FulfillmentAmountMismatch();
+        }
+        if (cursor != batchTokenIds.length)
+            revert FulfillmentBatchLengthMismatch();
+    }
 
     /// @dev Returns escrowed tokens for a fulfillment back to the supplier.
     function _returnFulfillmentTokens(uint256 fulfillmentId) private {

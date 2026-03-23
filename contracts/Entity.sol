@@ -7,6 +7,7 @@ import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/metatx/ERC2771ContextUpgradeable.sol";
 import "@openzeppelin/contracts/proxy/Clones.sol";
 import "./EntityAccount.sol";
+import "./IPaymentProcessor.sol";
 
 /// @title Entity
 /// @notice ERC721-based registry of supply chain entities.
@@ -24,6 +25,7 @@ contract Entity is
     address public entityAccountImplementation;
     mapping(bytes32 => bool) private _usedNonces;
     mapping(address => string) private _metadataUris;
+    IPaymentProcessor public paymentProcessor;
     // ---- future state variables go below this line ----
 
     event EntityRegistered(
@@ -72,6 +74,13 @@ contract Entity is
         require(!_usedNonces[nonce], "Nonce already used");
         _usedNonces[nonce] = true;
 
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.RegisterEntity
+            );
+        }
+
         entity = entityAccountImplementation.cloneDeterministic(nonce);
         EntityAccount(entity).initialize(address(this));
 
@@ -113,6 +122,14 @@ contract Entity is
             ownerOf(uint256(uint160(entity))) == _msgSender(),
             "Not entity owner"
         );
+
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPayment(
+                _msgSender(),
+                IPaymentProcessor.ActionType.UpdateEntityMeta
+            );
+        }
+
         _metadataUris[entity] = metadataUri;
         emit EntityMetadataUpdated(entity, name, metadataUri, peerUrl);
     }
@@ -140,6 +157,23 @@ contract Entity is
     ) public view override returns (string memory) {
         _requireOwned(tokenId);
         return _metadataUris[address(uint160(tokenId))];
+    }
+
+    // ─── Admin ──────────────────────────────────────────────────────────
+
+    /// @notice Set the payment processor contract address.
+    function setPaymentProcessor(address _pp) external onlyOwner {
+        paymentProcessor = IPaymentProcessor(_pp);
+    }
+
+    /// @notice Rescue an entity NFT by transferring it to a new owner.
+    ///         Only the contract owner (admin) can call this.
+    /// @param entity The EntityAccount address whose NFT to transfer.
+    /// @param newOwner The address to transfer the NFT to.
+    function rescueEntity(address entity, address newOwner) external onlyOwner {
+        uint256 tokenId = uint256(uint160(entity));
+        address currentOwner = ownerOf(tokenId); // reverts if not minted
+        _transfer(currentOwner, newOwner, tokenId);
     }
 
     // ─── ERC2771 context overrides ──────────────────────────────────────
