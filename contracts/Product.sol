@@ -25,6 +25,7 @@ contract Product is
     error NotEntityOwner();
     error ProductAlreadyRegistered();
     error TransferToNonEntity();
+    error ProductNotOwnedByEntity();
 
     // ─── State variables (append-only for upgrade safety) ───────────────
 
@@ -32,7 +33,12 @@ contract Product is
     mapping(uint256 => string) private _metadataUris;
     mapping(uint256 => address) private _productEntity;
     IPaymentProcessor public paymentProcessor;
+    /// @dev 0 = Goods (default for every existing product), 1 = Asset.
+    mapping(uint256 => uint8) private _productKind;
     // ---- future state variables go below this line ----
+
+    uint8 public constant KIND_GOODS = 0;
+    uint8 public constant KIND_ASSET = 1;
 
     // ─── Events ─────────────────────────────────────────────────────────
 
@@ -48,6 +54,12 @@ contract Product is
         bytes16 indexed productUuid,
         string name,
         string metadataUri
+    );
+
+    event ProductKindSet(
+        address indexed entity,
+        bytes16 indexed productUuid,
+        uint8 kind
     );
 
     event ProductTransferred(
@@ -137,6 +149,20 @@ contract Product is
         emit ProductMetadataUpdated(entity, productUuid, name, metadataUri);
     }
 
+    /// @notice Set a product's kind. Lots of an Asset product can only be
+    ///         used in production, never consumed; they leave the chain by
+    ///         burning (reason Disposed) or by being sold.
+    function setProductKind(
+        address entity,
+        bytes16 productUuid,
+        uint8 kind
+    ) external onlyEntityOwner(entity) {
+        uint256 tokenId = uint256(uint128(productUuid));
+        if (_ownerOf(tokenId) != entity) revert ProductNotOwnedByEntity();
+        _productKind[tokenId] = kind;
+        emit ProductKindSet(entity, productUuid, kind);
+    }
+
     // ─── Transfer ──────────────────────────────────────────────────────
 
     /// @notice Transfer a product NFT from one entity to another.
@@ -167,6 +193,13 @@ contract Product is
         uint256 tokenId
     ) external view override returns (address) {
         return _ownerOf(tokenId);
+    }
+
+    /// @notice Returns the product kind (0 = Goods, 1 = Asset).
+    function productKind(
+        uint256 tokenId
+    ) external view override returns (uint8) {
+        return _productKind[tokenId];
     }
 
     /// @notice ERC721 tokenURI override — returns the product's metadata URI.

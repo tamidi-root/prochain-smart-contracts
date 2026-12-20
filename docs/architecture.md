@@ -214,6 +214,29 @@ Supplier owns Entity #flour-mill (EntityAccount at 0x111)
    → 0x222 now holds 50 bread tokens
 ```
 
+## Production Runs (multi-output, assets)
+
+`produceRun(RunParams)` records one production run with any number of inputs and one or more output lots (`A + B → C + D + E`). The single-output `produce()` stays for existing callers.
+
+```solidity
+struct RunInput  { uint256 tokenId; uint256 amount; bool consume; bytes16 ingredientUuid; }
+struct RunOutput { bytes16 productUuid; bytes16 productionUuid; uint256 quantity; string metadataUri; uint64 expirationDate; }
+struct RunParams { address entity; bytes16 runUuid; RunInput[] inputs; RunOutput[] outputs; }
+```
+
+A run is processed in this order, atomically:
+
+1. Charge the fee once: `base + perOutput × outputs.length` (`PaymentProcessor.collectPaymentUnits`). Inputs are never charged.
+2. For every **used** input (`consume = false`), require `balanceOf(entity, lot) >= amount`. These checks run before any burn, so one lot can be both used and consumed (a crate pool where some crates are lost).
+3. Burn every **consumed** input in one `_burnBatch`. A lot of an **Asset** product cannot be consumed (`AssetCannotBeConsumed`); the same rule applies to `produce()` and `provisionalImport()`.
+4. Mint each output as a new lot; a reused `productionUuid` reverts (`LotAlreadyExists`).
+
+**Assets.** `Product.setProductKind(entity, productUuid, kind)` marks a product as `Asset` (1) instead of `Goods` (0, the default). Asset lots (a machine, a plot, a tree) are only ever *used* in runs. They leave the chain by `burnLots(..., Disposed, note)` or by being sold. How often an asset was used is counted by the indexer from `RunExecuted`, not stored on-chain.
+
+**Burning outside a run.** `burnLots(entity, tokenIds, amounts, reason, note)` with `BurnReason { Defect, Spoilage, Sample, Correction, TransitLoss, SoldOffChain, Disposed, Other }`. `SoldOffChain` records a sale to a party that is not an entity.
+
+**Fees.** `PaymentProcessor` keeps the base price per action (`actionPrices`) and a per-unit price (`actionUnitPrices`, default 0). With no per-unit price set, every run costs what a production cost before.
+
 ## Event Design
 
 Events are the indexer's API. They contain all data needed to build queryable off-chain state.
@@ -234,6 +257,23 @@ event ProductionExecuted(
     uint256[] inputAmounts,
     string metadataUri                  // IPFS CID
 );
+
+// Production runs (multi-output). Emitted once per run, then once per output.
+event RunExecuted(bytes16 indexed runUuid, address indexed producer, RunInput[] inputs, uint256 outputCount);
+event RunOutputMinted(
+    bytes16 indexed runUuid,
+    uint256 indexed batchTokenId,
+    address indexed producer,
+    bytes16 productionUuid,
+    bytes16 productUuid,
+    uint256 quantity,
+    string metadataUri,
+    uint64 expirationDate
+);
+event LotsBurned(address indexed entity, uint256[] tokenIds, uint256[] amounts, BurnReason reason, string note);
+
+// ─── Product ────────────────────────────────────
+event ProductKindSet(address indexed entity, bytes16 indexed productUuid, uint8 kind);
 
 // ─── Orders ─────────────────────────────────────
 event OrderCreated(
@@ -268,4 +308,5 @@ Note: Solidity limits events to 3 indexed parameters. `orderUuid` stays non-inde
 - Platform admin retains upgrade rights via `_authorizeUpgrade` restricted to `onlyOwner`
 - State variables use **append-only discipline** — never reorder or insert, only append at the end
 - OZ v5 base contracts use ERC-7201 namespaced storage internally, so their state won't collide with ours
+- The production-runs upgrade (`ignition/modules/UpgradeProductionRuns.ts`) upgrades PaymentProcessor and Product **before** Production, because Production calls `collectPaymentUnits` and `productKind`
 - EntityAccount.sol is not upgradeable (minimal clone), but new entities can use a new implementation if `entityAccountImplementation` is updated

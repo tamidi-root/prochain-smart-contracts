@@ -49,6 +49,11 @@ contract Production is
     error NotFulfillmentSupplier();
     error EscrowTimeoutNotReached();
     error BatchExpired(uint256 tokenId);
+    error EmptyRun();
+    error LotAlreadyExists(bytes16 productionUuid);
+    error AssetCannotBeConsumed(uint256 tokenId);
+    error InsufficientBalanceForUse(uint256 tokenId);
+    error BurnLengthMismatch();
 
     // ─── Enums ──────────────────────────────────────────────────────────
 
@@ -67,7 +72,48 @@ contract Production is
         Expired
     }
 
+    /// @notice Why lots were burned outside a production run.
+    enum BurnReason {
+        Defect,
+        Spoilage,
+        Sample,
+        Correction,
+        TransitLoss,
+        SoldOffChain, // sold to a party that is not an entity
+        Disposed, // an asset scrapped, cut down or lost
+        Other
+    }
+
     // ─── Structs ────────────────────────────────────────────────────────
+
+    /// @notice One input of a production run. `consume` burns `amount` of the
+    ///         lot; otherwise the lot is only used (e.g. a machine, a plot) and
+    ///         the entity must hold at least `amount` of it. Lots of an Asset
+    ///         product can only be used, never consumed.
+    struct RunInput {
+        uint256 tokenId;
+        uint256 amount;
+        bool consume;
+        bytes16 ingredientUuid; // recipe ingredient, or zero
+    }
+
+    /// @notice One output lot of a production run.
+    struct RunOutput {
+        bytes16 productUuid;
+        bytes16 productionUuid; // the lot UUID; must be new
+        uint256 quantity;
+        string metadataUri;
+        uint64 expirationDate;
+    }
+
+    /// @notice A production run: any number of inputs (consumed or used)
+    ///         to one or more output lots (A + B -> C + D + E).
+    struct RunParams {
+        address entity;
+        bytes16 runUuid;
+        RunInput[] inputs;
+        RunOutput[] outputs;
+    }
 
     struct ProduceParams {
         address entity;
@@ -144,6 +190,33 @@ contract Production is
         uint256[] inputAmounts,
         string metadataUri,
         uint64 expirationDate
+    );
+
+    /// @notice A production run's inputs. Its outputs follow as RunOutputMinted.
+    event RunExecuted(
+        bytes16 indexed runUuid,
+        address indexed producer,
+        RunInput[] inputs,
+        uint256 outputCount
+    );
+
+    event RunOutputMinted(
+        bytes16 indexed runUuid,
+        uint256 indexed batchTokenId,
+        address indexed producer,
+        bytes16 productionUuid,
+        bytes16 productUuid,
+        uint256 quantity,
+        string metadataUri,
+        uint64 expirationDate
+    );
+
+    event LotsBurned(
+        address indexed entity,
+        uint256[] tokenIds,
+        uint256[] amounts,
+        BurnReason reason,
+        string note
     );
 
     event ProductionIngredients(
@@ -244,9 +317,10 @@ contract Production is
         if (p.quantity == 0) revert QuantityMustBePositive();
 
         if (address(paymentProcessor) != address(0)) {
-            paymentProcessor.collectPayment(
+            paymentProcessor.collectPaymentUnits(
                 _msgSender(),
-                IPaymentProcessor.ActionType.CreateProduction
+                IPaymentProcessor.ActionType.CreateProduction,
+                1
             );
         }
 
@@ -258,6 +332,7 @@ contract Production is
             revert ProductNotOwnedByEntity();
 
         if (p.inputTokenIds.length > 0) {
+            _requireConsumable(p.inputTokenIds);
             _burnBatch(p.entity, p.inputTokenIds, p.inputAmounts);
         }
 
@@ -288,6 +363,115 @@ contract Production is
                 batchTokenId,
                 p.inputIngredientUuids
             );
+        }
+    }
+
+    /// @notice Run a production with any number of inputs and outputs.
+    ///         Used inputs are checked before anything is burned, so the same
+    ///         lot can be both used and consumed in one run. The fee is charged
+    ///         once: base + per-output price x number of outputs.
+    function produceRun(
+        RunParams calldata r
+    ) external onlyEntityOwner(r.entity) {
+        uint256 outputCount = r.outputs.length;
+        if (outputCount == 0) revert EmptyRun();
+
+        if (address(paymentProcessor) != address(0)) {
+            paymentProcessor.collectPaymentUnits(
+                _msgSender(),
+                IPaymentProcessor.ActionType.CreateProduction,
+                outputCount
+            );
+        }
+
+        //-- 1. Check used inputs, count consumed ones
+        uint256 consumeCount;
+        for (uint256 i = 0; i < r.inputs.length; i++) {
+            RunInput calldata input = r.inputs[i];
+            if (input.consume) {
+                consumeCount++;
+            } else if (balanceOf(r.entity, input.tokenId) < input.amount) {
+                revert InsufficientBalanceForUse(input.tokenId);
+            }
+        }
+
+        //-- 2. Burn consumed inputs (never assets)
+        if (consumeCount > 0) {
+            uint256[] memory ids = new uint256[](consumeCount);
+            uint256[] memory amounts = new uint256[](consumeCount);
+            uint256 k;
+            for (uint256 i = 0; i < r.inputs.length; i++) {
+                if (!r.inputs[i].consume) continue;
+                ids[k] = r.inputs[i].tokenId;
+                amounts[k] = r.inputs[i].amount;
+                k++;
+            }
+            _requireConsumable(ids);
+            _burnBatch(r.entity, ids, amounts);
+        }
+
+        emit RunExecuted(r.runUuid, r.entity, r.inputs, outputCount);
+
+        //-- 3. Mint each output as a new lot
+        for (uint256 i = 0; i < outputCount; i++) {
+            _mintRunOutput(r.entity, r.runUuid, r.outputs[i]);
+        }
+    }
+
+    /// @notice Burn lots outside a production run: defects, spoilage, a sale
+    ///         to a party that is not an entity (SoldOffChain), or disposing
+    ///         of an asset (Disposed).
+    function burnLots(
+        address entity,
+        uint256[] calldata tokenIds,
+        uint256[] calldata amounts,
+        BurnReason reason,
+        string calldata note
+    ) external onlyEntityOwner(entity) {
+        if (tokenIds.length == 0 || tokenIds.length != amounts.length)
+            revert BurnLengthMismatch();
+        _burnBatch(entity, tokenIds, amounts);
+        emit LotsBurned(entity, tokenIds, amounts, reason, note);
+    }
+
+    function _mintRunOutput(
+        address entity,
+        bytes16 runUuid,
+        RunOutput calldata o
+    ) private {
+        if (o.quantity == 0) revert QuantityMustBePositive();
+        if (!productContract.isRegisteredProduct(o.productUuid))
+            revert ProductNotRegistered();
+        if (productContract.productEntity(uint256(uint128(o.productUuid))) != entity)
+            revert ProductNotOwnedByEntity();
+        if (batchInfo[o.productionUuid].producer != address(0))
+            revert LotAlreadyExists(o.productionUuid);
+
+        uint256 batchTokenId = encodeTokenId(o.productUuid, o.productionUuid);
+        _mint(entity, batchTokenId, o.quantity, "");
+        batchInfo[o.productionUuid] = BatchInfo({
+            producer: entity,
+            producedAt: uint64(block.timestamp),
+            expirationDate: o.expirationDate
+        });
+
+        emit RunOutputMinted(
+            runUuid,
+            batchTokenId,
+            entity,
+            o.productionUuid,
+            o.productUuid,
+            o.quantity,
+            o.metadataUri,
+            o.expirationDate
+        );
+    }
+
+    /// @dev Reverts if any lot belongs to an Asset product (kind 1).
+    function _requireConsumable(uint256[] memory tokenIds) private view {
+        for (uint256 i = 0; i < tokenIds.length; i++) {
+            if (productContract.productKind(tokenIds[i] >> 128) == 1)
+                revert AssetCannotBeConsumed(tokenIds[i]);
         }
     }
 
@@ -545,7 +729,7 @@ contract Production is
         //-- collect all payments upfront
         if (address(paymentProcessor) != address(0)) {
             for (uint256 i = 0; i < p.productions.length; i++) {
-                paymentProcessor.collectPayment(sender, IPaymentProcessor.ActionType.CreateProduction);
+                paymentProcessor.collectPaymentUnits(sender, IPaymentProcessor.ActionType.CreateProduction, 1);
             }
             paymentProcessor.collectPayment(sender, IPaymentProcessor.ActionType.CreateOrder);
             paymentProcessor.collectPayment(sender, IPaymentProcessor.ActionType.FulfillOrder);
@@ -568,6 +752,7 @@ contract Production is
                 revert ProductNotOwnedByEntity();
 
             if (prod.inputTokenIds.length > 0) {
+                _requireConsumable(prod.inputTokenIds);
                 _burnBatch(p.supplier, prod.inputTokenIds, prod.inputAmounts);
             }
 

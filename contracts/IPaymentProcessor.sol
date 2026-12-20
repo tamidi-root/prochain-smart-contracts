@@ -13,4 +13,11 @@ interface IPaymentProcessor {
     }
 
     function collectPayment(address payer, ActionType action) external;
+
+    /// @notice Burns `actionPrices[action] + actionUnitPrices[action] * units`.
+    function collectPaymentUnits(
+        address payer,
+        ActionType action,
+        uint256 units
+    ) external;
 }

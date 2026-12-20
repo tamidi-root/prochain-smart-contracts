@@ -13,5 +13,11 @@
   "UpgradeProductModule": {
     "productProxyAddress": "",
     "forwarderAddress": ""
+  },
+  "UpgradeProductionRunsModule": {
+    "forwarderAddress": "0x16b80ECFEcf0Ebf46a3dDb2DE8fa78DFd60e66d7",
+    "processorProxyAddress": "0x96f3DE4bA2E8AF98368cA3C03a32265D9Af7BF80",
+    "productProxyAddress": "0xffbA3d2DCE0F23e510c7D7B7D00976Aa1391B429",
+    "productionProxyAddress": "0xe4A32717d411395A983d0ba1b56B552a3564402e"
   }
 }

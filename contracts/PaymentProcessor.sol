@@ -23,6 +23,8 @@ contract PaymentProcessor is
     SupplyChainToken public token;
     mapping(ActionType => uint256) public actionPrices;
     mapping(address => bool) public authorizedCallers;
+    /// @dev Extra price per unit (e.g. per production output), added to the base price.
+    mapping(ActionType => uint256) public actionUnitPrices;
     // ---- future state variables go below this line ----
 
     // ─── Events ─────────────────────────────────────────────────────────
@@ -33,6 +35,7 @@ contract PaymentProcessor is
         uint256 amount
     );
     event ActionPriceSet(ActionType indexed action, uint256 price);
+    event ActionUnitPriceSet(ActionType indexed action, uint256 price);
     event AuthorizedCallerSet(address indexed caller, bool authorized);
     event TokenUpdated(address indexed token);
 
@@ -66,6 +69,16 @@ contract PaymentProcessor is
         emit ActionPriceSet(action, price);
     }
 
+    /// @notice Set the per-unit price for an action. The charge for an action
+    ///         collected with units is `base + unitPrice * units`.
+    function setActionUnitPrice(
+        ActionType action,
+        uint256 price
+    ) external onlyOwner {
+        actionUnitPrices[action] = price;
+        emit ActionUnitPriceSet(action, price);
+    }
+
     /// @notice Authorize or deauthorize a caller contract.
     function setAuthorizedCaller(
         address caller,
@@ -84,11 +97,32 @@ contract PaymentProcessor is
         address payer,
         ActionType action
     ) external override {
+        _collect(payer, action, actionPrices[action]);
+    }
+
+    /// @notice Collect `base + unitPrice * units` in one burn. Production uses
+    ///         it with units = number of outputs; inputs are never charged.
+    function collectPaymentUnits(
+        address payer,
+        ActionType action,
+        uint256 units
+    ) external override {
+        _collect(
+            payer,
+            action,
+            actionPrices[action] + actionUnitPrices[action] * units
+        );
+    }
+
+    function _collect(
+        address payer,
+        ActionType action,
+        uint256 amount
+    ) private {
         if (!authorizedCallers[msg.sender]) revert UnauthorizedCaller();
-        uint256 price = actionPrices[action];
-        if (price == 0) return;
-        token.burnFrom(payer, price);
-        emit PaymentCollected(payer, action, price);
+        if (amount == 0) return;
+        token.burnFrom(payer, amount);
+        emit PaymentCollected(payer, action, amount);
     }
 
     // ─── UUPS ───────────────────────────────────────────────────────────

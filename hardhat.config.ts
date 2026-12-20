@@ -13,6 +13,8 @@ export default defineConfig({
             enabled: true,
             runs: 200,
           },
+          // Production is close to the 24 KB limit; via-IR keeps it ~3.6 KB smaller.
+          viaIR: true,
         },
       },
       production: {
@@ -22,6 +24,8 @@ export default defineConfig({
             enabled: true,
             runs: 200,
           },
+          // Production is close to the 24 KB limit; via-IR keeps it ~3.6 KB smaller.
+          viaIR: true,
         },
       },
     },

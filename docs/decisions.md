@@ -162,3 +162,17 @@ Architectural decisions made during the smart contract design phase, with contex
 - EntityAccount doesn't need to initiate transactions; all actions go through Production.sol
 - Minimal code = smaller clone deployment cost
 - If future needs arise, new entities can be registered with a richer implementation
+
+---
+
+## D13: Multi-Output Runs, Assets and Per-Output Fees (in-place upgrade)
+
+**Decision (2026-12-20):** add `produceRun` (any inputs, one or more outputs), used vs consumed inputs, Asset products, `burnLots` with a reason, and a `base + perOutput × outputs` production fee, as an upgrade of the existing contracts. Existing entities, products and lots stay.
+
+**Rationale:**
+- Real production has by-products and reusable inputs (machines, plots, crate pools) that `A + B → C` with every input burned cannot represent.
+- **Assets can only be used, never consumed** (enforced on-chain). An asset ends by `burnLots(..., Disposed)` or by being sold; no special "consume an asset" path.
+- **Fee per output, inputs free:** charging per input would push organisations to record fewer inputs, which is the traceability itself. The fee is collected once per run (each extra `collectPayment` call costs ~8.5k gas).
+- **Usage count in the indexer:** an on-chain counter would cost ~5k gas per asset per run and no contract rule depends on it.
+- **via-IR:** Production was 23.0 KB of the 24 KB limit; via-IR brings it to ~21.8 KB with the new code.
+- The rest of the v2 design (new registries, guardian recovery, timelock) is not part of this change.

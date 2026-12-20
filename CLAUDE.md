@@ -44,6 +44,15 @@ tokenId = uint256(keccak256(abi.encodePacked(productionUuid)))
 - Quality/tracking data lives on IPFS, CID passed as parameter
 - Only the entity owner can call produce on behalf of their entity
 
+### produceRun() — multi-output runs and assets
+
+- Any number of inputs, one or more output lots in one atomic run
+- Inputs are either **consumed** (burned) or **used** (balance checked, not burned)
+- Lots of an **Asset** product (`Product.setProductKind`) can only be used; they end via `burnLots(..., Disposed)` or a sale
+- `burnLots()` burns with a reason (`Defect`, `SoldOffChain`, `Disposed`, …)
+- Fee per run: `base + perOutput × outputs` via `PaymentProcessor.collectPaymentUnits`
+- See docs/architecture.md "Production Runs" and docs/decisions.md D13
+
 ### Orders (on-chain buy intent)
 
 Orders are submitted on-chain with multiple items, providing a full demand→supply→settlement trail:
